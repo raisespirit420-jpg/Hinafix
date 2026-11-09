@@ -1,0 +1,174 @@
+local coreGui = game:GetService("CoreGui")
+local players = game:GetService("Players")
+local teleportService = game:GetService("TeleportService")
+local userInputService = game:GetService("UserInputService")
+
+local player = players.LocalPlayer
+
+pcall(function()
+	local old = coreGui:FindFirstChild("RaiseScriptFixGui") or player.PlayerGui:FindFirstChild("RaiseScriptFixGui")
+	if old then old:Destroy() end
+end)
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "RaiseScriptFixGui"
+gui.ResetOnSpawn = false
+
+if syn and syn.protect_gui then
+	syn.protect_gui(gui)
+	gui.Parent = coreGui
+else
+	pcall(function() gui.Parent = coreGui end)
+	if gui.Parent ~= coreGui then
+		gui.Parent = player:WaitForChild("PlayerGui")
+	end
+end
+
+local box = Instance.new("Frame")
+box.Size = UDim2.new(0, 360, 0, 50)
+box.Position = UDim2.new(0.5, -180, 0, 15)
+box.BackgroundColor3 = Color3.fromRGB(255, 220, 235)
+box.BackgroundTransparency = 0.25
+box.BorderSizePixel = 0
+box.Active = true
+box.ClipsDescendants = true
+box.Parent = gui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 10)
+corner.Parent = box
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(255, 150, 190)
+stroke.Transparency = 0.3
+stroke.Thickness = 1.5
+stroke.Parent = box
+
+local dragging, dragInput, dragStart, startPos
+
+box.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = box.Position
+		input.Changed:Connect(function()
+			if input.UserInputState == Enum.UserInputState.End then
+				dragging = false
+			end
+		end)
+	end
+end)
+
+box.InputChanged:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		dragInput = input
+	end
+end)
+
+userInputService.InputChanged:Connect(function(input)
+	if input == dragInput and dragging then
+		local delta = input.Position - dragStart
+		box.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+	end
+end)
+
+local hima = Instance.new("ImageLabel")
+hima.Size = UDim2.new(0, 38, 0, 38)
+hima.Position = UDim2.new(0, 7, 0.5, -19)
+hima.BackgroundColor3 = Color3.fromRGB(255, 180, 210)
+hima.BackgroundTransparency = 0.4
+hima.BorderSizePixel = 0
+hima.Image = "rbxassetid://86309408271097"
+hima.Parent = box
+
+local himaCorner = Instance.new("UICorner")
+himaCorner.CornerRadius = UDim.new(1, 0)
+himaCorner.Parent = hima
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -120, 0, 20)
+title.Position = UDim2.new(0, 52, 0, 8)
+title.BackgroundTransparency = 1
+title.TextColor3 = Color3.fromRGB(90, 40, 65)
+title.TextSize = 13
+title.Font = Enum.Font.GothamBold
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Text = "Hina Fix"
+title.Parent = box
+
+local sub = Instance.new("TextLabel")
+sub.Size = UDim2.new(1, -120, 0, 16)
+sub.Position = UDim2.new(0, 52, 0, 26)
+sub.BackgroundTransparency = 1
+sub.TextColor3 = Color3.fromRGB(130, 75, 100)
+sub.TextSize = 11
+sub.Font = Enum.Font.GothamMedium
+sub.TextXAlignment = Enum.TextXAlignment.Left
+sub.Text = "Scanning for hina..."
+sub.Parent = box
+
+local badge = Instance.new("Frame")
+badge.Size = UDim2.new(0, 55, 0, 26)
+badge.Position = UDim2.new(1, -63, 0.5, -13)
+badge.BackgroundColor3 = Color3.fromRGB(255, 200, 215)
+badge.BackgroundTransparency = 0.3
+badge.BorderSizePixel = 0
+badge.Parent = box
+
+local badgeCorner = Instance.new("UICorner")
+badgeCorner.CornerRadius = UDim.new(0, 6)
+badgeCorner.Parent = badge
+
+local icon = Instance.new("TextLabel")
+icon.Size = UDim2.new(1, 0, 1, 0)
+icon.BackgroundTransparency = 1
+icon.TextSize = 14
+icon.Font = Enum.Font.GothamBold
+icon.Text = "..."
+icon.TextColor3 = Color3.fromRGB(110, 50, 75)
+icon.Parent = badge
+
+local function check()
+	local ok, res = pcall(function()
+		local rg = coreGui:FindFirstChild("RobloxGui")
+		if rg then
+			return rg:FindFirstChild("HinaToggleButton") ~= nil
+		end
+		return false
+	end)
+	return ok and res
+end
+
+task.spawn(function()
+	if check() then
+		icon.Text = "✔"
+		icon.TextColor3 = Color3.fromRGB(40, 160, 90)
+		sub.Text = "Hina detected!"
+		task.wait(5)
+		gui:Destroy()
+	else
+		icon.Text = "❌"
+		icon.TextColor3 = Color3.fromRGB(210, 60, 90)
+		sub.Text = "Hina NOT detected!"
+		local foundLater = false
+		for i = 30, 1, -1 do
+			sub.Text = string.format("Hina NOT detected! (%ds)", i)
+			if check() then
+				foundLater = true
+				break
+			end
+			task.wait(1)
+		end
+		
+		if foundLater then
+			icon.Text = "✔"
+			icon.TextColor3 = Color3.fromRGB(40, 160, 90)
+			sub.Text = "Hina detected!"
+			task.wait(5)
+			gui:Destroy()
+		else
+			sub.Text = "Teleporting..."
+			teleportService:Teleport(8304191830, player)
+		end
+	end
+end)
