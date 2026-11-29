@@ -1,174 +1,774 @@
-local coreGui = game:GetService("CoreGui")
-local players = game:GetService("Players")
-local teleportService = game:GetService("TeleportService")
-local userInputService = game:GetService("UserInputService")
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
 
-local player = players.LocalPlayer
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
 
-pcall(function()
-	local old = coreGui:FindFirstChild("RaiseScriptFixGui") or player.PlayerGui:FindFirstChild("RaiseScriptFixGui")
-	if old then old:Destroy() end
-end)
+local GUI_NAME = "VortexFarmHub"
 
-local gui = Instance.new("ScreenGui")
-gui.Name = "RaiseScriptFixGui"
-gui.ResetOnSpawn = false
-
-if syn and syn.protect_gui then
-	syn.protect_gui(gui)
-	gui.Parent = coreGui
-else
-	pcall(function() gui.Parent = coreGui end)
-	if gui.Parent ~= coreGui then
-		gui.Parent = player:WaitForChild("PlayerGui")
+local function destroyPreviousGuis()
+	local env = (typeof(getgenv) == "function" and getgenv()) or _G
+	if env and env._VortexFarmHubGui then
+		pcall(function()
+			env._VortexFarmHubGui:Destroy()
+		end)
+		env._VortexFarmHubGui = nil
 	end
+
+	for _, child in ipairs(playerGui:GetChildren()) do
+		if child.Name == GUI_NAME then
+			child:Destroy()
+		end
+	end
+
+	pcall(function()
+		local coreGui = game:GetService("CoreGui")
+		for _, child in ipairs(coreGui:GetChildren()) do
+			if child.Name == GUI_NAME then
+				child:Destroy()
+			end
+		end
+	end)
 end
 
-local box = Instance.new("Frame")
-box.Size = UDim2.new(0, 360, 0, 50)
-box.Position = UDim2.new(0.5, -180, 0, 15)
-box.BackgroundColor3 = Color3.fromRGB(255, 220, 235)
-box.BackgroundTransparency = 0.25
-box.BorderSizePixel = 0
-box.Active = true
-box.ClipsDescendants = true
-box.Parent = gui
+local VortexUI = {}
+VortexUI.__index = VortexUI
 
-local corner = Instance.new("UICorner")
-corner.CornerRadius = UDim.new(0, 10)
-corner.Parent = box
+local Theme = {
+	Bg = Color3.fromRGB(14, 15, 20),
+	Sidebar = Color3.fromRGB(19, 21, 28),
+	Card = Color3.fromRGB(23, 25, 34),
+	CardHover = Color3.fromRGB(30, 33, 45),
+	Accent = Color3.fromRGB(139, 92, 246),
+	AccentDim = Color3.fromRGB(88, 56, 165),
+	Text = Color3.fromRGB(235, 238, 248),
+	SubText = Color3.fromRGB(140, 146, 168),
+	Stroke = Color3.fromRGB(40, 44, 58),
+}
 
-local stroke = Instance.new("UIStroke")
-stroke.Color = Color3.fromRGB(255, 150, 190)
-stroke.Transparency = 0.3
-stroke.Thickness = 1.5
-stroke.Parent = box
+local function tween(obj, props, duration)
+	TweenService:Create(obj, TweenInfo.new(duration or 0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+end
 
-local dragging, dragInput, dragStart, startPos
+function VortexUI.new(titleText: string)
+	destroyPreviousGuis()
 
-box.InputBegan:Connect(function(input)
-	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-		dragging = true
-		dragStart = input.Position
-		startPos = box.Position
-		input.Changed:Connect(function()
-			if input.UserInputState == Enum.UserInputState.End then
-				dragging = false
+	local self = setmetatable({}, VortexUI)
+	self.Tabs = {}
+	self.ActiveTab = nil
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = GUI_NAME
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 999999
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+	local env = (typeof(getgenv) == "function" and getgenv()) or _G
+	if env then
+		env._VortexFarmHubGui = gui
+	end
+
+	local parentedToCore = false
+	pcall(function()
+		if typeof(gethui) == "function" then
+			gui.Parent = gethui()
+			parentedToCore = true
+		else
+			local coreGui = game:GetService("CoreGui")
+			gui.Parent = coreGui
+			parentedToCore = true
+		end
+	end)
+	if not parentedToCore then
+		gui.Parent = playerGui
+	end
+
+	-- Keep display order high even if other GUIs spawn later
+	gui:GetPropertyChangedSignal("DisplayOrder"):Connect(function()
+		if gui.DisplayOrder < 999999 then
+			gui.DisplayOrder = 999999
+		end
+	end)
+
+	self.Gui = gui
+
+	local main = Instance.new("Frame")
+	main.Name = "Main"
+	main.Size = UDim2.fromOffset(560, 380)
+	main.Position = UDim2.new(0.5, -280, 0.5, -190)
+	main.BackgroundColor3 = Theme.Bg
+	main.BorderSizePixel = 0
+	main.ClipsDescendants = true
+	main.Parent = gui
+	self.Main = main
+
+	local mainCorner = Instance.new("UICorner")
+	mainCorner.CornerRadius = UDim.new(0, 10)
+	mainCorner.Parent = main
+
+	local mainStroke = Instance.new("UIStroke")
+	mainStroke.Color = Theme.Stroke
+	mainStroke.Thickness = 1
+	mainStroke.Parent = main
+
+	local header = Instance.new("Frame")
+	header.Name = "Header"
+	header.Size = UDim2.new(1, 0, 0, 40)
+	header.BackgroundColor3 = Theme.Sidebar
+	header.BorderSizePixel = 0
+	header.Parent = main
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -120, 1, 0)
+	title.Position = UDim2.fromOffset(14, 0)
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.GothamBold
+	title.Text = titleText or "VORTEX // HUB"
+	title.TextColor3 = Theme.Text
+	title.TextSize = 14
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Parent = header
+
+	local keyHint = Instance.new("TextLabel")
+	keyHint.Size = UDim2.fromOffset(110, 40)
+	keyHint.Position = UDim2.new(1, -120, 0, 0)
+	keyHint.BackgroundTransparency = 1
+	keyHint.Font = Enum.Font.Gotham
+	keyHint.Text = "[RShift] Toggle"
+	keyHint.TextColor3 = Theme.SubText
+	keyHint.TextSize = 11
+	keyHint.TextXAlignment = Enum.TextXAlignment.Right
+	keyHint.Parent = header
+
+	local dragging, dragStart, startPos = false, Vector2.zero, UDim2.zero
+	header.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = main.Position
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - dragStart
+			main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+
+	UserInputService.InputBegan:Connect(function(input, gp)
+		if not gp and input.KeyCode == Enum.KeyCode.RightShift then
+			main.Visible = not main.Visible
+		end
+	end)
+
+	local sidebar = Instance.new("Frame")
+	sidebar.Name = "Sidebar"
+	sidebar.Size = UDim2.new(0, 140, 1, -40)
+	sidebar.Position = UDim2.fromOffset(0, 40)
+	sidebar.BackgroundColor3 = Theme.Sidebar
+	sidebar.BorderSizePixel = 0
+	sidebar.Parent = main
+
+	local sideLayout = Instance.new("UIListLayout")
+	sideLayout.Padding = UDim.new(0, 6)
+	sideLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	sideLayout.Parent = sidebar
+
+	local sidePad = Instance.new("UIPadding")
+	sidePad.PaddingTop = UDim.new(0, 10)
+	sidePad.PaddingLeft = UDim.new(0, 8)
+	sidePad.PaddingRight = UDim.new(0, 8)
+	sidePad.Parent = sidebar
+
+	self.Sidebar = sidebar
+
+	local contentArea = Instance.new("Frame")
+	contentArea.Name = "ContentArea"
+	contentArea.Size = UDim2.new(1, -140, 1, -40)
+	contentArea.Position = UDim2.fromOffset(140, 40)
+	contentArea.BackgroundTransparency = 1
+	contentArea.Parent = main
+	self.ContentArea = contentArea
+
+	return self
+end
+
+function VortexUI:CreateTab(tabName: string)
+	local tab = {}
+
+	local tabBtn = Instance.new("TextButton")
+	tabBtn.Name = tabName .. "Btn"
+	tabBtn.Size = UDim2.new(1, 0, 0, 32)
+	tabBtn.BackgroundColor3 = Theme.Card
+	tabBtn.BackgroundTransparency = 1
+	tabBtn.BorderSizePixel = 0
+	tabBtn.Font = Enum.Font.GothamSemibold
+	tabBtn.Text = "  " .. tabName
+	tabBtn.TextColor3 = Theme.SubText
+	tabBtn.TextSize = 13
+	tabBtn.TextXAlignment = Enum.TextXAlignment.Left
+	tabBtn.Parent = self.Sidebar
+
+	local btnCorner = Instance.new("UICorner")
+	btnCorner.CornerRadius = UDim.new(0, 6)
+	btnCorner.Parent = tabBtn
+
+	local indicator = Instance.new("Frame")
+	indicator.Size = UDim2.new(0, 3, 0.6, 0)
+	indicator.Position = UDim2.new(0, 0, 0.2, 0)
+	indicator.BackgroundColor3 = Theme.Accent
+	indicator.BackgroundTransparency = 1
+	indicator.BorderSizePixel = 0
+	indicator.Parent = tabBtn
+
+	local page = Instance.new("ScrollingFrame")
+	page.Name = tabName .. "Page"
+	page.Size = UDim2.fromScale(1, 1)
+	page.BackgroundTransparency = 1
+	page.BorderSizePixel = 0
+	page.ScrollBarThickness = 3
+	page.ScrollBarImageColor3 = Theme.Accent
+	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	page.CanvasSize = UDim2.new(0, 0, 0, 0)
+	page.Visible = false
+	page.Parent = self.ContentArea
+
+	local pageLayout = Instance.new("UIListLayout")
+	pageLayout.Padding = UDim.new(0, 8)
+	pageLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	pageLayout.Parent = page
+
+	local pagePad = Instance.new("UIPadding")
+	pagePad.PaddingTop = UDim.new(0, 10)
+	pagePad.PaddingBottom = UDim.new(0, 10)
+	pagePad.PaddingLeft = UDim.new(0, 12)
+	pagePad.PaddingRight = UDim.new(0, 12)
+	pagePad.Parent = page
+
+	local function activate()
+		for _, t in ipairs(self.Tabs) do
+			t.Page.Visible = false
+			tween(t.Button, { BackgroundTransparency = 1, TextColor3 = Theme.SubText })
+			tween(t.Indicator, { BackgroundTransparency = 1 })
+		end
+		page.Visible = true
+		tween(tabBtn, { BackgroundTransparency = 0, TextColor3 = Theme.Text })
+		tween(indicator, { BackgroundTransparency = 0 })
+		self.ActiveTab = tab
+	end
+
+	tabBtn.MouseButton1Click:Connect(activate)
+
+	tab.Button = tabBtn
+	tab.Indicator = indicator
+	tab.Page = page
+	table.insert(self.Tabs, tab)
+
+	if #self.Tabs == 1 then
+		activate()
+	end
+
+	function tab:AddToggle(text: string, default: boolean, callback: (boolean) -> ())
+		local state = default or false
+
+		local row = Instance.new("TextButton")
+		row.Size = UDim2.new(1, 0, 0, 38)
+		row.BackgroundColor3 = Theme.Card
+		row.BorderSizePixel = 0
+		row.Text = ""
+		row.AutoButtonColor = false
+		row.Parent = page
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 7)
+		corner.Parent = row
+
+		local label = Instance.new("TextLabel")
+		label.Size = UDim2.new(1, -60, 1, 0)
+		label.Position = UDim2.fromOffset(12, 0)
+		label.BackgroundTransparency = 1
+		label.Font = Enum.Font.GothamMedium
+		label.Text = text
+		label.TextColor3 = Theme.Text
+		label.TextSize = 13
+		label.TextXAlignment = Enum.TextXAlignment.Left
+		label.Parent = row
+
+		local pill = Instance.new("Frame")
+		pill.Size = UDim2.fromOffset(38, 20)
+		pill.Position = UDim2.new(1, -50, 0.5, -10)
+		pill.BackgroundColor3 = state and Theme.Accent or Color3.fromRGB(45, 49, 64)
+		pill.BorderSizePixel = 0
+		pill.Parent = row
+
+		local pillCorner = Instance.new("UICorner")
+		pillCorner.CornerRadius = UDim.new(1, 0)
+		pillCorner.Parent = pill
+
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.fromOffset(14, 14)
+		knob.Position = state and UDim2.fromOffset(21, 3) or UDim2.fromOffset(3, 3)
+		knob.BackgroundColor3 = Color3.fromRGB(245, 246, 250)
+		knob.BorderSizePixel = 0
+		knob.Parent = pill
+
+		local knobCorner = Instance.new("UICorner")
+		knobCorner.CornerRadius = UDim.new(1, 0)
+		knobCorner.Parent = knob
+
+		row.MouseButton1Click:Connect(function()
+			state = not state
+			tween(pill, { BackgroundColor3 = state and Theme.Accent or Color3.fromRGB(45, 49, 64) })
+			tween(knob, { Position = state and UDim2.fromOffset(21, 3) or UDim2.fromOffset(3, 3) })
+			if callback then
+				task.spawn(callback, state)
 			end
 		end)
 	end
-end)
 
-box.InputChanged:Connect(function(input)
-	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-		dragInput = input
-	end
-end)
+	function tab:AddDropdown(text: string, options: { string }, default: string?, callback: (string) -> ())
+		local open = false
+		local currentOptions = table.clone(options)
+		local selected = default or currentOptions[1] or "None"
 
-userInputService.InputChanged:Connect(function(input)
-	if input == dragInput and dragging then
-		local delta = input.Position - dragStart
-		box.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
-	end
-end)
+		local container = Instance.new("Frame")
+		container.Size = UDim2.new(1, 0, 0, 38)
+		container.BackgroundColor3 = Theme.Card
+		container.BorderSizePixel = 0
+		container.ClipsDescendants = true
+		container.Parent = page
 
-local hima = Instance.new("ImageLabel")
-hima.Size = UDim2.new(0, 38, 0, 38)
-hima.Position = UDim2.new(0, 7, 0.5, -19)
-hima.BackgroundColor3 = Color3.fromRGB(255, 180, 210)
-hima.BackgroundTransparency = 0.4
-hima.BorderSizePixel = 0
-hima.Image = "rbxassetid://86309408271097"
-hima.Parent = box
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 7)
+		corner.Parent = container
 
-local himaCorner = Instance.new("UICorner")
-himaCorner.CornerRadius = UDim.new(1, 0)
-himaCorner.Parent = hima
+		local headerBtn = Instance.new("TextButton")
+		headerBtn.Size = UDim2.new(1, 0, 0, 38)
+		headerBtn.BackgroundTransparency = 1
+		headerBtn.Text = ""
+		headerBtn.Parent = container
 
-local title = Instance.new("TextLabel")
-title.Size = UDim2.new(1, -120, 0, 20)
-title.Position = UDim2.new(0, 52, 0, 8)
-title.BackgroundTransparency = 1
-title.TextColor3 = Color3.fromRGB(90, 40, 65)
-title.TextSize = 13
-title.Font = Enum.Font.GothamBold
-title.TextXAlignment = Enum.TextXAlignment.Left
-title.Text = "Hina Fix"
-title.Parent = box
+		local titleLbl = Instance.new("TextLabel")
+		titleLbl.Size = UDim2.new(0.42, 0, 1, 0)
+		titleLbl.Position = UDim2.fromOffset(12, 0)
+		titleLbl.BackgroundTransparency = 1
+		titleLbl.Font = Enum.Font.GothamMedium
+		titleLbl.Text = text
+		titleLbl.TextColor3 = Theme.Text
+		titleLbl.TextSize = 13
+		titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+		titleLbl.Parent = headerBtn
 
-local sub = Instance.new("TextLabel")
-sub.Size = UDim2.new(1, -120, 0, 16)
-sub.Position = UDim2.new(0, 52, 0, 26)
-sub.BackgroundTransparency = 1
-sub.TextColor3 = Color3.fromRGB(130, 75, 100)
-sub.TextSize = 11
-sub.Font = Enum.Font.GothamMedium
-sub.TextXAlignment = Enum.TextXAlignment.Left
-sub.Text = "Scanning for hina..."
-sub.Parent = box
+		local valLbl = Instance.new("TextLabel")
+		valLbl.Size = UDim2.new(0.58, -14, 1, 0)
+		valLbl.Position = UDim2.new(0.42, 0, 0, 0)
+		valLbl.BackgroundTransparency = 1
+		valLbl.Font = Enum.Font.GothamSemibold
+		valLbl.Text = selected .. "  v"
+		valLbl.TextColor3 = Theme.Accent
+		valLbl.TextSize = 12
+		valLbl.TextXAlignment = Enum.TextXAlignment.Right
+		valLbl.Parent = headerBtn
 
-local badge = Instance.new("Frame")
-badge.Size = UDim2.new(0, 55, 0, 26)
-badge.Position = UDim2.new(1, -63, 0.5, -13)
-badge.BackgroundColor3 = Color3.fromRGB(255, 200, 215)
-badge.BackgroundTransparency = 0.3
-badge.BorderSizePixel = 0
-badge.Parent = box
+		local listFrame = Instance.new("ScrollingFrame")
+		listFrame.Size = UDim2.new(1, -16, 0, 112)
+		listFrame.Position = UDim2.fromOffset(8, 40)
+		listFrame.BackgroundTransparency = 1
+		listFrame.BorderSizePixel = 0
+		listFrame.ScrollBarThickness = 2
+		listFrame.ScrollBarImageColor3 = Theme.Accent
+		listFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		listFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+		listFrame.Parent = container
 
-local badgeCorner = Instance.new("UICorner")
-badgeCorner.CornerRadius = UDim.new(0, 6)
-badgeCorner.Parent = badge
+		local listLayout = Instance.new("UIListLayout")
+		listLayout.Padding = UDim.new(0, 4)
+		listLayout.Parent = listFrame
 
-local icon = Instance.new("TextLabel")
-icon.Size = UDim2.new(1, 0, 1, 0)
-icon.BackgroundTransparency = 1
-icon.TextSize = 14
-icon.Font = Enum.Font.GothamBold
-icon.Text = "..."
-icon.TextColor3 = Color3.fromRGB(110, 50, 75)
-icon.Parent = badge
-
-local function check()
-	local ok, res = pcall(function()
-		local rg = coreGui:FindFirstChild("RobloxGui")
-		if rg then
-			return rg:FindFirstChild("HinaToggleButton") ~= nil
+		local function getExpandedHeight()
+			local rows = math.min(#currentOptions, 4)
+			return 44 + math.max(rows, 1) * 32
 		end
-		return false
-	end)
-	return ok and res
+
+		local function setOpen(state: boolean)
+			open = state
+			valLbl.Text = selected .. (open and "  ^" or "  v")
+			tween(container, { Size = UDim2.new(1, 0, 0, open and getExpandedHeight() or 38) })
+		end
+
+		local function rebuildOptions(newOptions: { string }, keepSelected: boolean?)
+			currentOptions = table.clone(newOptions)
+			for _, child in ipairs(listFrame:GetChildren()) do
+				if child:IsA("TextButton") then
+					child:Destroy()
+				end
+			end
+
+			if not keepSelected or not table.find(currentOptions, selected) then
+				selected = currentOptions[1] or "None"
+			end
+			valLbl.Text = selected .. (open and "  ^" or "  v")
+
+			for _, opt in ipairs(currentOptions) do
+				local optBtn = Instance.new("TextButton")
+				optBtn.Size = UDim2.new(1, 0, 0, 28)
+				optBtn.BackgroundColor3 = Theme.Bg
+				optBtn.BorderSizePixel = 0
+				optBtn.Font = Enum.Font.Gotham
+				optBtn.Text = "  " .. opt
+				optBtn.TextColor3 = Theme.Text
+				optBtn.TextSize = 12
+				optBtn.TextXAlignment = Enum.TextXAlignment.Left
+				optBtn.Parent = listFrame
+
+				local optCorner = Instance.new("UICorner")
+				optCorner.CornerRadius = UDim.new(0, 5)
+				optCorner.Parent = optBtn
+
+				optBtn.MouseButton1Click:Connect(function()
+					selected = opt
+					setOpen(false)
+					if callback then
+						task.spawn(callback, selected)
+					end
+				end)
+			end
+
+			if open then
+				tween(container, { Size = UDim2.new(1, 0, 0, getExpandedHeight()) })
+			end
+		end
+
+		rebuildOptions(currentOptions, true)
+		headerBtn.MouseButton1Click:Connect(function()
+			setOpen(not open)
+		end)
+
+		return {
+			SetOptions = rebuildOptions,
+			GetValue = function()
+				return selected
+			end,
+		}
+	end
+
+	function tab:AddMultiDropdown(text: string, options: { string }, defaultSelected: { string }?, callback: ({ string }) -> ())
+		local open = false
+		local currentOptions = table.clone(options)
+		local selectedMap: { [string]: boolean } = {}
+		local optionButtons: { [string]: TextButton } = {}
+
+		if defaultSelected then
+			for _, item in ipairs(defaultSelected) do
+				selectedMap[item] = true
+			end
+		end
+
+		local function getSelectedList(): { string }
+			local list = {}
+			for _, opt in ipairs(currentOptions) do
+				if selectedMap[opt] then
+					table.insert(list, opt)
+				end
+			end
+			return list
+		end
+
+		local function formatSummary(): string
+			local list = getSelectedList()
+			if #list == 0 then
+				return "None"
+			elseif #list <= 2 then
+				return table.concat(list, ", ")
+			else
+				return tostring(#list) .. " Selected"
+			end
+		end
+
+		local container = Instance.new("Frame")
+		container.Size = UDim2.new(1, 0, 0, 38)
+		container.BackgroundColor3 = Theme.Card
+		container.BorderSizePixel = 0
+		container.ClipsDescendants = true
+		container.Parent = page
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 7)
+		corner.Parent = container
+
+		local headerBtn = Instance.new("TextButton")
+		headerBtn.Size = UDim2.new(1, 0, 0, 38)
+		headerBtn.BackgroundTransparency = 1
+		headerBtn.Text = ""
+		headerBtn.Parent = container
+
+		local titleLbl = Instance.new("TextLabel")
+		titleLbl.Size = UDim2.new(0.4, 0, 1, 0)
+		titleLbl.Position = UDim2.fromOffset(12, 0)
+		titleLbl.BackgroundTransparency = 1
+		titleLbl.Font = Enum.Font.GothamMedium
+		titleLbl.Text = text
+		titleLbl.TextColor3 = Theme.Text
+		titleLbl.TextSize = 13
+		titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+		titleLbl.Parent = headerBtn
+
+		local valLbl = Instance.new("TextLabel")
+		valLbl.Size = UDim2.new(0.6, -14, 1, 0)
+		valLbl.Position = UDim2.new(0.4, 0, 0, 0)
+		valLbl.BackgroundTransparency = 1
+		valLbl.Font = Enum.Font.GothamSemibold
+		valLbl.Text = formatSummary() .. "  v"
+		valLbl.TextColor3 = Theme.Accent
+		valLbl.TextSize = 12
+		valLbl.TextXAlignment = Enum.TextXAlignment.Right
+		valLbl.Parent = headerBtn
+
+		local listFrame = Instance.new("ScrollingFrame")
+		listFrame.Size = UDim2.new(1, -16, 0, 128)
+		listFrame.Position = UDim2.fromOffset(8, 40)
+		listFrame.BackgroundTransparency = 1
+		listFrame.BorderSizePixel = 0
+		listFrame.ScrollBarThickness = 2
+		listFrame.ScrollBarImageColor3 = Theme.Accent
+		listFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		listFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+		listFrame.Parent = container
+
+		local listLayout = Instance.new("UIListLayout")
+		listLayout.Padding = UDim.new(0, 4)
+		listLayout.Parent = listFrame
+
+		local function getExpandedHeight()
+			local rows = math.min(#currentOptions, 4)
+			return 44 + math.max(rows, 1) * 32
+		end
+
+		local function updateHeaderText()
+			valLbl.Text = formatSummary() .. (open and "  ^" or "  v")
+		end
+
+		local function refreshButtonVisuals()
+			for opt, btn in pairs(optionButtons) do
+				local isPicked = selectedMap[opt] == true
+				btn.BackgroundColor3 = isPicked and Theme.AccentDim or Theme.Bg
+				btn.Text = (isPicked and "  [x] " or "  [ ] ") .. opt
+			end
+		end
+
+		local function setOpen(state: boolean)
+			open = state
+			updateHeaderText()
+			tween(container, { Size = UDim2.new(1, 0, 0, open and getExpandedHeight() or 38) })
+		end
+
+		local function rebuildOptions(newOptions: { string }, keepSelected: boolean?)
+			currentOptions = table.clone(newOptions)
+			if not keepSelected then
+				table.clear(selectedMap)
+			else
+				local validSet: { [string]: boolean } = {}
+				for _, opt in ipairs(currentOptions) do
+					validSet[opt] = true
+				end
+				for k in pairs(selectedMap) do
+					if not validSet[k] then
+						selectedMap[k] = nil
+					end
+				end
+			end
+
+			table.clear(optionButtons)
+			for _, child in ipairs(listFrame:GetChildren()) do
+				if child:IsA("TextButton") then
+					child:Destroy()
+				end
+			end
+
+			for _, opt in ipairs(currentOptions) do
+				local isPicked = selectedMap[opt] == true
+				local optBtn = Instance.new("TextButton")
+				optBtn.Size = UDim2.new(1, 0, 0, 28)
+				optBtn.BackgroundColor3 = isPicked and Theme.AccentDim or Theme.Bg
+				optBtn.BorderSizePixel = 0
+				optBtn.Font = Enum.Font.Gotham
+				optBtn.Text = (isPicked and "  [x] " or "  [ ] ") .. opt
+				optBtn.TextColor3 = Theme.Text
+				optBtn.TextSize = 12
+				optBtn.TextXAlignment = Enum.TextXAlignment.Left
+				optBtn.Parent = listFrame
+				optionButtons[opt] = optBtn
+
+				local optCorner = Instance.new("UICorner")
+				optCorner.CornerRadius = UDim.new(0, 5)
+				optCorner.Parent = optBtn
+
+				optBtn.MouseButton1Click:Connect(function()
+					selectedMap[opt] = not selectedMap[opt]
+					if not selectedMap[opt] then
+						selectedMap[opt] = nil
+					end
+					refreshButtonVisuals()
+					updateHeaderText()
+					if callback then
+						task.spawn(callback, getSelectedList())
+					end
+				end)
+			end
+
+			updateHeaderText()
+			if open then
+				tween(container, { Size = UDim2.new(1, 0, 0, getExpandedHeight()) })
+			end
+		end
+
+		rebuildOptions(currentOptions, true)
+		headerBtn.MouseButton1Click:Connect(function()
+			setOpen(not open)
+		end)
+
+		return {
+			SetOptions = rebuildOptions,
+			GetSelected = getSelectedList,
+			SetSelected = function(items: { string })
+				table.clear(selectedMap)
+				for _, item in ipairs(items) do
+					if table.find(currentOptions, item) then
+						selectedMap[item] = true
+					end
+				end
+				refreshButtonVisuals()
+				updateHeaderText()
+				if callback then
+					task.spawn(callback, getSelectedList())
+				end
+			end,
+		}
+	end
+
+	function tab:AddSlider(text: string, min: number, max: number, default: number, callback: (number) -> ())
+		local value = math.clamp(default or min, min, max)
+		local draggingSlider = false
+
+		local card = Instance.new("Frame")
+		card.Size = UDim2.new(1, 0, 0, 52)
+		card.BackgroundColor3 = Theme.Card
+		card.BorderSizePixel = 0
+		card.Parent = page
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 7)
+		corner.Parent = card
+
+		local label = Instance.new("TextLabel")
+		label.Size = UDim2.new(1, -70, 0, 24)
+		label.Position = UDim2.fromOffset(12, 4)
+		label.BackgroundTransparency = 1
+		label.Font = Enum.Font.GothamMedium
+		label.Text = text
+		label.TextColor3 = Theme.Text
+		label.TextSize = 13
+		label.TextXAlignment = Enum.TextXAlignment.Left
+		label.Parent = card
+
+		local valLabel = Instance.new("TextLabel")
+		valLabel.Size = UDim2.fromOffset(50, 24)
+		valLabel.Position = UDim2.new(1, -62, 0, 4)
+		valLabel.BackgroundTransparency = 1
+		valLabel.Font = Enum.Font.GothamBold
+		valLabel.Text = tostring(value)
+		valLabel.TextColor3 = Theme.Accent
+		valLabel.TextSize = 12
+		valLabel.TextXAlignment = Enum.TextXAlignment.Right
+		valLabel.Parent = card
+
+		local track = Instance.new("TextButton")
+		track.Size = UDim2.new(1, -24, 0, 6)
+		track.Position = UDim2.fromOffset(12, 34)
+		track.BackgroundColor3 = Theme.Bg
+		track.BorderSizePixel = 0
+		track.Text = ""
+		track.AutoButtonColor = false
+		track.Parent = card
+
+		local trackCorner = Instance.new("UICorner")
+		trackCorner.CornerRadius = UDim.new(1, 0)
+		trackCorner.Parent = track
+
+		local fill = Instance.new("Frame")
+		fill.Size = UDim2.new((value - min) / (max - min), 0, 1, 0)
+		fill.BackgroundColor3 = Theme.Accent
+		fill.BorderSizePixel = 0
+		fill.Parent = track
+
+		local fillCorner = Instance.new("UICorner")
+		fillCorner.CornerRadius = UDim.new(1, 0)
+		fillCorner.Parent = fill
+
+		local function update(inputX: number)
+			local pct = math.clamp((inputX - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
+			value = math.floor(min + (max - min) * pct + 0.5)
+			valLabel.Text = tostring(value)
+			fill.Size = UDim2.new(pct, 0, 1, 0)
+			if callback then
+				task.spawn(callback, value)
+			end
+		end
+
+		track.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				draggingSlider = true
+				update(input.Position.X)
+			end
+		end)
+		UserInputService.InputChanged:Connect(function(input)
+			if draggingSlider and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				update(input.Position.X)
+			end
+		end)
+		UserInputService.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				draggingSlider = false
+			end
+		end)
+	end
+
+	function tab:AddButton(text: string, callback: () -> ())
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1, 0, 0, 36)
+		btn.BackgroundColor3 = Theme.AccentDim
+		btn.BorderSizePixel = 0
+		btn.Font = Enum.Font.GothamSemibold
+		btn.Text = text
+		btn.TextColor3 = Theme.Text
+		btn.TextSize = 13
+		btn.Parent = page
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 7)
+		corner.Parent = btn
+
+		btn.MouseEnter:Connect(function()
+			tween(btn, { BackgroundColor3 = Theme.Accent })
+		end)
+		btn.MouseLeave:Connect(function()
+			tween(btn, { BackgroundColor3 = Theme.AccentDim })
+		end)
+		btn.MouseButton1Click:Connect(function()
+			if callback then
+				task.spawn(callback)
+			end
+		end)
+	end
+
+	return tab
 end
 
-task.spawn(function()
-	if check() then
-		icon.Text = "✔"
-		icon.TextColor3 = Color3.fromRGB(40, 160, 90)
-		sub.Text = "Hina detected!"
-		task.wait(5)
-		gui:Destroy()
-	else
-		icon.Text = "❌"
-		icon.TextColor3 = Color3.fromRGB(210, 60, 90)
-		sub.Text = "Hina NOT detected!"
-		local foundLater = false
-		for i = 30, 1, -1 do
-			sub.Text = string.format("Hina NOT detected! (%ds)", i)
-			if check() then
-				foundLater = true
-				break
-			end
-			task.wait(1)
-		end
-		
-		if foundLater then
-			icon.Text = "✔"
-			icon.TextColor3 = Color3.fromRGB(40, 160, 90)
-			sub.Text = "Hina detected!"
-			task.wait(5)
-			gui:Destroy()
-		else
-			sub.Text = "Teleporting..."
-			teleportService:Teleport(8304191830, player)
-		end
-	end
-end)
+return VortexUI
