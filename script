@@ -1,774 +1,1159 @@
+--!nonstrict
+-- Vortex Macro v2 | __namecall-hook recorder + event-driven state
+-- Records the real PlaceUnit / UpgradeUnit calls the game makes, replays them later.
+
 local Players = game:GetService("Players")
-local TweenService = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
 
-local player = Players.LocalPlayer
-local playerGui = player:WaitForChild("PlayerGui")
+local LP = Players.LocalPlayer or Players.PlayerAdded:Wait()
+local FOLDER, DEFAULT_FILE, VERSION = "VortexMacros", "macro_1.json", 2
 
-local GUI_NAME = "VortexFarmHub"
+-- ============================================================================
+-- 0. LIFECYCLE (re-executing cleanly replaces the old instance)
+-- ============================================================================
+local genv = (getgenv and getgenv()) or _G
+if genv.VortexMacroShutdown then pcall(genv.VortexMacroShutdown) end
 
-local function destroyPreviousGuis()
-	local env = (typeof(getgenv) == "function" and getgenv()) or _G
-	if env and env._VortexFarmHubGui then
-		pcall(function()
-			env._VortexFarmHubGui:Destroy()
-		end)
-		env._VortexFarmHubGui = nil
-	end
+local State = { Alive = true }
+local Conns: { RBXScriptConnection } = {}
+local function track(c) table.insert(Conns, c) return c end
 
-	for _, child in ipairs(playerGui:GetChildren()) do
-		if child.Name == GUI_NAME then
-			child:Destroy()
+local HAS_HOOK = type(hookmetamethod) == "function"
+	and type(getnamecallmethod) == "function"
+	and type(checkcaller) == "function"
+local newc = newcclosure or function(f) return f end
+
+-- ============================================================================
+-- 1. REMOTES
+-- ============================================================================
+local WATCH = { PlaceUnit = "place", UpgradeUnit = "upgrade", ChangeSpeedRemoteFunction = "speed" }
+local WATCH_LOWER = { placeunit = "place", upgradeunit = "upgrade", changespeedremotefunction = "speed" }
+local Remotes = {}
+
+local function getRemote(kind: string): Instance?
+	local r = Remotes[kind]
+	if r and r.Parent then return r end
+	for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+		if (d:IsA("RemoteFunction") or d:IsA("RemoteEvent")) and WATCH_LOWER[d.Name:lower()] == kind then
+			Remotes[kind] = d
+			return d
 		end
 	end
-
-	pcall(function()
-		local coreGui = game:GetService("CoreGui")
-		for _, child in ipairs(coreGui:GetChildren()) do
-			if child.Name == GUI_NAME then
-				child:Destroy()
-			end
-		end
-	end)
+	return nil
 end
 
-local VortexUI = {}
-VortexUI.__index = VortexUI
+local function callRemote(remote: Instance?, ...)
+	if not remote then return false, nil, "Remote missing" end
+	local args = table.pack(...)
+	local res = table.pack(pcall(function()
+		if remote:IsA("RemoteFunction") then
+			return remote:InvokeServer(table.unpack(args, 1, args.n))
+		end
+		remote:FireServer(table.unpack(args, 1, args.n))
+	end))
+	return res[1], res[2], res[3]
+end
 
-local Theme = {
-	Bg = Color3.fromRGB(14, 15, 20),
-	Sidebar = Color3.fromRGB(19, 21, 28),
-	Card = Color3.fromRGB(23, 25, 34),
-	CardHover = Color3.fromRGB(30, 33, 45),
-	Accent = Color3.fromRGB(139, 92, 246),
-	AccentDim = Color3.fromRGB(88, 56, 165),
-	Text = Color3.fromRGB(235, 238, 248),
-	SubText = Color3.fromRGB(140, 146, 168),
-	Stroke = Color3.fromRGB(40, 44, 58),
+-- ============================================================================
+-- 2. MACRO STATE (Yen / Wave are cached and updated by events, never polled)
+-- ============================================================================
+local Macro = {
+	Recording = false, Playing = false,
+	Auto2x = false, Loop = false, AutoSaveFinal = true,
+	AutoSaved = false, Ran2x = false,
+	FileName = DEFAULT_FILE, Token = 0, LastClock = 0,
+	Yen = nil, Wave = nil, MaxWave = nil,
+	Steps = {}, Capped = {},
+	Webhook = "", WebhookOn = false,
+	NewRound = true, RoundStart = nil, PeakWave = 0, RoundMax = nil,
+	Status = "Ready",
+	OnStatus = nil, OnHud = nil, OnState = nil,
 }
 
-local function tween(obj, props, duration)
-	TweenService:Create(obj, TweenInfo.new(duration or 0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+local function setStatus(msg: string)
+	Macro.Status = tostring(msg)
+	if Macro.OnStatus then pcall(Macro.OnStatus, Macro.Status) end
+end
+local function hud() if Macro.OnHud then pcall(Macro.OnHud) end end
+local function stateChanged() if Macro.OnState then pcall(Macro.OnState) end end
+local function fmt(n) return n and tostring(math.floor(n)) or "--" end
+
+local MULT = { K = 1e3, M = 1e6, B = 1e9, T = 1e12 }
+local function parseAmount(raw): number?
+	if type(raw) == "number" then return raw == raw and raw or nil end
+	if type(raw) ~= "string" then return nil end
+	local neg = raw:find("-", 1, true) or raw:find("(", 1, true)
+	local num, suf = raw:gsub(",", ""):match("([%d%.]+)%s*([KkMmBbTt]?)")
+	local base = tonumber(num)
+	if not base then return nil end
+	local v = base * (MULT[(suf or ""):upper()] or 1)
+	return neg and -v or v
 end
 
-function VortexUI.new(titleText: string)
-	destroyPreviousGuis()
-
-	local self = setmetatable({}, VortexUI)
-	self.Tabs = {}
-	self.ActiveTab = nil
-
-	local gui = Instance.new("ScreenGui")
-	gui.Name = GUI_NAME
-	gui.ResetOnSpawn = false
-	gui.IgnoreGuiInset = true
-	gui.DisplayOrder = 999999
-	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-
-	local env = (typeof(getgenv) == "function" and getgenv()) or _G
-	if env then
-		env._VortexFarmHubGui = gui
+local function setYen(v)
+	local n = parseAmount(v)
+	if n ~= nil then
+		Macro.Yen = n
+		hud()
 	end
+end
 
-	local parentedToCore = false
-	pcall(function()
-		if typeof(gethui) == "function" then
-			gui.Parent = gethui()
-			parentedToCore = true
+local YEN_NAMES = { coins = true, coin = true, yen = true, cash = true }
+local YenConn = nil
+local YenSrc = nil
+local function bindYen()
+	if YenConn then YenConn:Disconnect() YenConn = nil end
+	YenSrc = nil
+	local stats = LP:WaitForChild("leaderstats", 10)
+	if stats then
+		local obj = stats:FindFirstChild("Coins")
+		if not obj then
+			for _, s in ipairs(stats:GetChildren()) do
+				if YEN_NAMES[s.Name:lower()] then obj = s break end
+			end
+		end
+		if obj and obj:IsA("ValueBase") then
+			setYen(obj.Value)
+			YenConn = track(obj.Changed:Connect(setYen))
+			YenSrc = obj
+			return true
+		end
+	end
+	-- fallback: a HUD label with a yen amount
+	local pg = LP:WaitForChild("PlayerGui")
+	for _, d in ipairs(pg:GetDescendants()) do
+		if d:IsA("TextLabel") and (d.Text:find("¥", 1, true) or d.Text:lower():find("yen", 1, true))
+			and parseAmount(d.Text) ~= nil then
+			setYen(d.Text)
+			YenConn = track(d:GetPropertyChangedSignal("Text"):Connect(function() setYen(d.Text) end))
+			YenSrc = d
+			return true
+		end
+	end
+	return false
+end
+
+-- Wave logic -----------------------------------------------------------------
+local armedW0, prevW = false, nil
+
+local function applySpeedOnce()
+	if Macro.Ran2x then return end
+	Macro.Ran2x = true
+	callRemote(getRemote("speed"))
+	setStatus("2x speed applied")
+end
+
+local function onWave()
+	local w, maxW = Macro.Wave, Macro.MaxWave
+	hud()
+	if w == nil then return end
+
+	if w == 0 or (prevW ~= nil and prevW > w) then
+		Macro.Ran2x = false
+		Macro.AutoSaved = false
+		Macro.NewRound = true
+	end
+	if maxW then Macro.RoundMax = maxW end
+	if w >= 1 then
+		if Macro.NewRound then
+			Macro.NewRound = false
+			Macro.RoundStart = os.clock()
+			Macro.PeakWave = 0
+		end
+		if w > Macro.PeakWave then Macro.PeakWave = w end
+	end
+	if Macro.Auto2x and not Macro.Ran2x and w >= 1 then
+		task.spawn(applySpeedOnce)
+	end
+	if Macro.Recording and Macro.AutoSaveFinal and not Macro.AutoSaved and maxW and maxW > 0 and w >= maxW then
+		Macro.AutoSaved = true
+		task.spawn(function()
+			Macro:Save()
+			setStatus(string.format("Final wave %d/%d -> auto-saved (%d steps)", w, maxW, #Macro.Steps))
+		end)
+	end
+	prevW = w
+
+	if w == 0 then
+		table.clear(Macro.Capped)
+		if Macro.Loop and not armedW0 then
+			armedW0 = true
+			Macro:Stop()
+			setStatus("Wave 0 -> waiting for wave 1")
+		end
+	elseif w == 1 and Macro.Loop and armedW0 and #Macro.Steps > 0 then
+		armedW0 = false
+		Macro:Play()
+	elseif w > 1 then
+		armedW0 = false
+	end
+end
+
+local waveLabel: TextLabel? = nil
+local function hookWave(lbl: TextLabel)
+	if waveLabel == lbl then return end
+	waveLabel = lbl
+	local function upd()
+		local a, b = lbl.Text:match("(%-?%d+)%s*/%s*(%-?%d+)")
+		if a and b then
+			Macro.Wave, Macro.MaxWave = tonumber(a), tonumber(b)
 		else
-			local coreGui = game:GetService("CoreGui")
-			gui.Parent = coreGui
-			parentedToCore = true
+			Macro.Wave, Macro.MaxWave = tonumber(lbl.Text:match("%-?%d+")), nil
 		end
-	end)
-	if not parentedToCore then
-		gui.Parent = playerGui
+		onWave()
 	end
-
-	-- Keep display order high even if other GUIs spawn later
-	gui:GetPropertyChangedSignal("DisplayOrder"):Connect(function()
-		if gui.DisplayOrder < 999999 then
-			gui.DisplayOrder = 999999
-		end
-	end)
-
-	self.Gui = gui
-
-	local main = Instance.new("Frame")
-	main.Name = "Main"
-	main.Size = UDim2.fromOffset(560, 380)
-	main.Position = UDim2.new(0.5, -280, 0.5, -190)
-	main.BackgroundColor3 = Theme.Bg
-	main.BorderSizePixel = 0
-	main.ClipsDescendants = true
-	main.Parent = gui
-	self.Main = main
-
-	local mainCorner = Instance.new("UICorner")
-	mainCorner.CornerRadius = UDim.new(0, 10)
-	mainCorner.Parent = main
-
-	local mainStroke = Instance.new("UIStroke")
-	mainStroke.Color = Theme.Stroke
-	mainStroke.Thickness = 1
-	mainStroke.Parent = main
-
-	local header = Instance.new("Frame")
-	header.Name = "Header"
-	header.Size = UDim2.new(1, 0, 0, 40)
-	header.BackgroundColor3 = Theme.Sidebar
-	header.BorderSizePixel = 0
-	header.Parent = main
-
-	local title = Instance.new("TextLabel")
-	title.Size = UDim2.new(1, -120, 1, 0)
-	title.Position = UDim2.fromOffset(14, 0)
-	title.BackgroundTransparency = 1
-	title.Font = Enum.Font.GothamBold
-	title.Text = titleText or "VORTEX // HUB"
-	title.TextColor3 = Theme.Text
-	title.TextSize = 14
-	title.TextXAlignment = Enum.TextXAlignment.Left
-	title.Parent = header
-
-	local keyHint = Instance.new("TextLabel")
-	keyHint.Size = UDim2.fromOffset(110, 40)
-	keyHint.Position = UDim2.new(1, -120, 0, 0)
-	keyHint.BackgroundTransparency = 1
-	keyHint.Font = Enum.Font.Gotham
-	keyHint.Text = "[RShift] Toggle"
-	keyHint.TextColor3 = Theme.SubText
-	keyHint.TextSize = 11
-	keyHint.TextXAlignment = Enum.TextXAlignment.Right
-	keyHint.Parent = header
-
-	local dragging, dragStart, startPos = false, Vector2.zero, UDim2.zero
-	header.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging = true
-			dragStart = input.Position
-			startPos = main.Position
-		end
-	end)
-	UserInputService.InputChanged:Connect(function(input)
-		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-			local delta = input.Position - dragStart
-			main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
-		end
-	end)
-	UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging = false
-		end
-	end)
-
-	UserInputService.InputBegan:Connect(function(input, gp)
-		if not gp and input.KeyCode == Enum.KeyCode.RightShift then
-			main.Visible = not main.Visible
-		end
-	end)
-
-	local sidebar = Instance.new("Frame")
-	sidebar.Name = "Sidebar"
-	sidebar.Size = UDim2.new(0, 140, 1, -40)
-	sidebar.Position = UDim2.fromOffset(0, 40)
-	sidebar.BackgroundColor3 = Theme.Sidebar
-	sidebar.BorderSizePixel = 0
-	sidebar.Parent = main
-
-	local sideLayout = Instance.new("UIListLayout")
-	sideLayout.Padding = UDim.new(0, 6)
-	sideLayout.SortOrder = Enum.SortOrder.LayoutOrder
-	sideLayout.Parent = sidebar
-
-	local sidePad = Instance.new("UIPadding")
-	sidePad.PaddingTop = UDim.new(0, 10)
-	sidePad.PaddingLeft = UDim.new(0, 8)
-	sidePad.PaddingRight = UDim.new(0, 8)
-	sidePad.Parent = sidebar
-
-	self.Sidebar = sidebar
-
-	local contentArea = Instance.new("Frame")
-	contentArea.Name = "ContentArea"
-	contentArea.Size = UDim2.new(1, -140, 1, -40)
-	contentArea.Position = UDim2.fromOffset(140, 40)
-	contentArea.BackgroundTransparency = 1
-	contentArea.Parent = main
-	self.ContentArea = contentArea
-
-	return self
+	track(lbl:GetPropertyChangedSignal("Text"):Connect(upd))
+	upd()
 end
 
-function VortexUI:CreateTab(tabName: string)
-	local tab = {}
-
-	local tabBtn = Instance.new("TextButton")
-	tabBtn.Name = tabName .. "Btn"
-	tabBtn.Size = UDim2.new(1, 0, 0, 32)
-	tabBtn.BackgroundColor3 = Theme.Card
-	tabBtn.BackgroundTransparency = 1
-	tabBtn.BorderSizePixel = 0
-	tabBtn.Font = Enum.Font.GothamSemibold
-	tabBtn.Text = "  " .. tabName
-	tabBtn.TextColor3 = Theme.SubText
-	tabBtn.TextSize = 13
-	tabBtn.TextXAlignment = Enum.TextXAlignment.Left
-	tabBtn.Parent = self.Sidebar
-
-	local btnCorner = Instance.new("UICorner")
-	btnCorner.CornerRadius = UDim.new(0, 6)
-	btnCorner.Parent = tabBtn
-
-	local indicator = Instance.new("Frame")
-	indicator.Size = UDim2.new(0, 3, 0.6, 0)
-	indicator.Position = UDim2.new(0, 0, 0.2, 0)
-	indicator.BackgroundColor3 = Theme.Accent
-	indicator.BackgroundTransparency = 1
-	indicator.BorderSizePixel = 0
-	indicator.Parent = tabBtn
-
-	local page = Instance.new("ScrollingFrame")
-	page.Name = tabName .. "Page"
-	page.Size = UDim2.fromScale(1, 1)
-	page.BackgroundTransparency = 1
-	page.BorderSizePixel = 0
-	page.ScrollBarThickness = 3
-	page.ScrollBarImageColor3 = Theme.Accent
-	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
-	page.CanvasSize = UDim2.new(0, 0, 0, 0)
-	page.Visible = false
-	page.Parent = self.ContentArea
-
-	local pageLayout = Instance.new("UIListLayout")
-	pageLayout.Padding = UDim.new(0, 8)
-	pageLayout.SortOrder = Enum.SortOrder.LayoutOrder
-	pageLayout.Parent = page
-
-	local pagePad = Instance.new("UIPadding")
-	pagePad.PaddingTop = UDim.new(0, 10)
-	pagePad.PaddingBottom = UDim.new(0, 10)
-	pagePad.PaddingLeft = UDim.new(0, 12)
-	pagePad.PaddingRight = UDim.new(0, 12)
-	pagePad.Parent = page
-
-	local function activate()
-		for _, t in ipairs(self.Tabs) do
-			t.Page.Visible = false
-			tween(t.Button, { BackgroundTransparency = 1, TextColor3 = Theme.SubText })
-			tween(t.Indicator, { BackgroundTransparency = 1 })
-		end
-		page.Visible = true
-		tween(tabBtn, { BackgroundTransparency = 0, TextColor3 = Theme.Text })
-		tween(indicator, { BackgroundTransparency = 0 })
-		self.ActiveTab = tab
-	end
-
-	tabBtn.MouseButton1Click:Connect(activate)
-
-	tab.Button = tabBtn
-	tab.Indicator = indicator
-	tab.Page = page
-	table.insert(self.Tabs, tab)
-
-	if #self.Tabs == 1 then
-		activate()
-	end
-
-	function tab:AddToggle(text: string, default: boolean, callback: (boolean) -> ())
-		local state = default or false
-
-		local row = Instance.new("TextButton")
-		row.Size = UDim2.new(1, 0, 0, 38)
-		row.BackgroundColor3 = Theme.Card
-		row.BorderSizePixel = 0
-		row.Text = ""
-		row.AutoButtonColor = false
-		row.Parent = page
-
-		local corner = Instance.new("UICorner")
-		corner.CornerRadius = UDim.new(0, 7)
-		corner.Parent = row
-
-		local label = Instance.new("TextLabel")
-		label.Size = UDim2.new(1, -60, 1, 0)
-		label.Position = UDim2.fromOffset(12, 0)
-		label.BackgroundTransparency = 1
-		label.Font = Enum.Font.GothamMedium
-		label.Text = text
-		label.TextColor3 = Theme.Text
-		label.TextSize = 13
-		label.TextXAlignment = Enum.TextXAlignment.Left
-		label.Parent = row
-
-		local pill = Instance.new("Frame")
-		pill.Size = UDim2.fromOffset(38, 20)
-		pill.Position = UDim2.new(1, -50, 0.5, -10)
-		pill.BackgroundColor3 = state and Theme.Accent or Color3.fromRGB(45, 49, 64)
-		pill.BorderSizePixel = 0
-		pill.Parent = row
-
-		local pillCorner = Instance.new("UICorner")
-		pillCorner.CornerRadius = UDim.new(1, 0)
-		pillCorner.Parent = pill
-
-		local knob = Instance.new("Frame")
-		knob.Size = UDim2.fromOffset(14, 14)
-		knob.Position = state and UDim2.fromOffset(21, 3) or UDim2.fromOffset(3, 3)
-		knob.BackgroundColor3 = Color3.fromRGB(245, 246, 250)
-		knob.BorderSizePixel = 0
-		knob.Parent = pill
-
-		local knobCorner = Instance.new("UICorner")
-		knobCorner.CornerRadius = UDim.new(1, 0)
-		knobCorner.Parent = knob
-
-		row.MouseButton1Click:Connect(function()
-			state = not state
-			tween(pill, { BackgroundColor3 = state and Theme.Accent or Color3.fromRGB(45, 49, 64) })
-			tween(knob, { Position = state and UDim2.fromOffset(21, 3) or UDim2.fromOffset(3, 3) })
-			if callback then
-				task.spawn(callback, state)
-			end
-		end)
-	end
-
-	function tab:AddDropdown(text: string, options: { string }, default: string?, callback: (string) -> ())
-		local open = false
-		local currentOptions = table.clone(options)
-		local selected = default or currentOptions[1] or "None"
-
-		local container = Instance.new("Frame")
-		container.Size = UDim2.new(1, 0, 0, 38)
-		container.BackgroundColor3 = Theme.Card
-		container.BorderSizePixel = 0
-		container.ClipsDescendants = true
-		container.Parent = page
-
-		local corner = Instance.new("UICorner")
-		corner.CornerRadius = UDim.new(0, 7)
-		corner.Parent = container
-
-		local headerBtn = Instance.new("TextButton")
-		headerBtn.Size = UDim2.new(1, 0, 0, 38)
-		headerBtn.BackgroundTransparency = 1
-		headerBtn.Text = ""
-		headerBtn.Parent = container
-
-		local titleLbl = Instance.new("TextLabel")
-		titleLbl.Size = UDim2.new(0.42, 0, 1, 0)
-		titleLbl.Position = UDim2.fromOffset(12, 0)
-		titleLbl.BackgroundTransparency = 1
-		titleLbl.Font = Enum.Font.GothamMedium
-		titleLbl.Text = text
-		titleLbl.TextColor3 = Theme.Text
-		titleLbl.TextSize = 13
-		titleLbl.TextXAlignment = Enum.TextXAlignment.Left
-		titleLbl.Parent = headerBtn
-
-		local valLbl = Instance.new("TextLabel")
-		valLbl.Size = UDim2.new(0.58, -14, 1, 0)
-		valLbl.Position = UDim2.new(0.42, 0, 0, 0)
-		valLbl.BackgroundTransparency = 1
-		valLbl.Font = Enum.Font.GothamSemibold
-		valLbl.Text = selected .. "  v"
-		valLbl.TextColor3 = Theme.Accent
-		valLbl.TextSize = 12
-		valLbl.TextXAlignment = Enum.TextXAlignment.Right
-		valLbl.Parent = headerBtn
-
-		local listFrame = Instance.new("ScrollingFrame")
-		listFrame.Size = UDim2.new(1, -16, 0, 112)
-		listFrame.Position = UDim2.fromOffset(8, 40)
-		listFrame.BackgroundTransparency = 1
-		listFrame.BorderSizePixel = 0
-		listFrame.ScrollBarThickness = 2
-		listFrame.ScrollBarImageColor3 = Theme.Accent
-		listFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
-		listFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
-		listFrame.Parent = container
-
-		local listLayout = Instance.new("UIListLayout")
-		listLayout.Padding = UDim.new(0, 4)
-		listLayout.Parent = listFrame
-
-		local function getExpandedHeight()
-			local rows = math.min(#currentOptions, 4)
-			return 44 + math.max(rows, 1) * 32
-		end
-
-		local function setOpen(state: boolean)
-			open = state
-			valLbl.Text = selected .. (open and "  ^" or "  v")
-			tween(container, { Size = UDim2.new(1, 0, 0, open and getExpandedHeight() or 38) })
-		end
-
-		local function rebuildOptions(newOptions: { string }, keepSelected: boolean?)
-			currentOptions = table.clone(newOptions)
-			for _, child in ipairs(listFrame:GetChildren()) do
-				if child:IsA("TextButton") then
-					child:Destroy()
-				end
-			end
-
-			if not keepSelected or not table.find(currentOptions, selected) then
-				selected = currentOptions[1] or "None"
-			end
-			valLbl.Text = selected .. (open and "  ^" or "  v")
-
-			for _, opt in ipairs(currentOptions) do
-				local optBtn = Instance.new("TextButton")
-				optBtn.Size = UDim2.new(1, 0, 0, 28)
-				optBtn.BackgroundColor3 = Theme.Bg
-				optBtn.BorderSizePixel = 0
-				optBtn.Font = Enum.Font.Gotham
-				optBtn.Text = "  " .. opt
-				optBtn.TextColor3 = Theme.Text
-				optBtn.TextSize = 12
-				optBtn.TextXAlignment = Enum.TextXAlignment.Left
-				optBtn.Parent = listFrame
-
-				local optCorner = Instance.new("UICorner")
-				optCorner.CornerRadius = UDim.new(0, 5)
-				optCorner.Parent = optBtn
-
-				optBtn.MouseButton1Click:Connect(function()
-					selected = opt
-					setOpen(false)
-					if callback then
-						task.spawn(callback, selected)
-					end
-				end)
-			end
-
-			if open then
-				tween(container, { Size = UDim2.new(1, 0, 0, getExpandedHeight()) })
-			end
-		end
-
-		rebuildOptions(currentOptions, true)
-		headerBtn.MouseButton1Click:Connect(function()
-			setOpen(not open)
-		end)
-
-		return {
-			SetOptions = rebuildOptions,
-			GetValue = function()
-				return selected
-			end,
-		}
-	end
-
-	function tab:AddMultiDropdown(text: string, options: { string }, defaultSelected: { string }?, callback: ({ string }) -> ())
-		local open = false
-		local currentOptions = table.clone(options)
-		local selectedMap: { [string]: boolean } = {}
-		local optionButtons: { [string]: TextButton } = {}
-
-		if defaultSelected then
-			for _, item in ipairs(defaultSelected) do
-				selectedMap[item] = true
-			end
-		end
-
-		local function getSelectedList(): { string }
-			local list = {}
-			for _, opt in ipairs(currentOptions) do
-				if selectedMap[opt] then
-					table.insert(list, opt)
-				end
-			end
-			return list
-		end
-
-		local function formatSummary(): string
-			local list = getSelectedList()
-			if #list == 0 then
-				return "None"
-			elseif #list <= 2 then
-				return table.concat(list, ", ")
-			else
-				return tostring(#list) .. " Selected"
-			end
-		end
-
-		local container = Instance.new("Frame")
-		container.Size = UDim2.new(1, 0, 0, 38)
-		container.BackgroundColor3 = Theme.Card
-		container.BorderSizePixel = 0
-		container.ClipsDescendants = true
-		container.Parent = page
-
-		local corner = Instance.new("UICorner")
-		corner.CornerRadius = UDim.new(0, 7)
-		corner.Parent = container
-
-		local headerBtn = Instance.new("TextButton")
-		headerBtn.Size = UDim2.new(1, 0, 0, 38)
-		headerBtn.BackgroundTransparency = 1
-		headerBtn.Text = ""
-		headerBtn.Parent = container
-
-		local titleLbl = Instance.new("TextLabel")
-		titleLbl.Size = UDim2.new(0.4, 0, 1, 0)
-		titleLbl.Position = UDim2.fromOffset(12, 0)
-		titleLbl.BackgroundTransparency = 1
-		titleLbl.Font = Enum.Font.GothamMedium
-		titleLbl.Text = text
-		titleLbl.TextColor3 = Theme.Text
-		titleLbl.TextSize = 13
-		titleLbl.TextXAlignment = Enum.TextXAlignment.Left
-		titleLbl.Parent = headerBtn
-
-		local valLbl = Instance.new("TextLabel")
-		valLbl.Size = UDim2.new(0.6, -14, 1, 0)
-		valLbl.Position = UDim2.new(0.4, 0, 0, 0)
-		valLbl.BackgroundTransparency = 1
-		valLbl.Font = Enum.Font.GothamSemibold
-		valLbl.Text = formatSummary() .. "  v"
-		valLbl.TextColor3 = Theme.Accent
-		valLbl.TextSize = 12
-		valLbl.TextXAlignment = Enum.TextXAlignment.Right
-		valLbl.Parent = headerBtn
-
-		local listFrame = Instance.new("ScrollingFrame")
-		listFrame.Size = UDim2.new(1, -16, 0, 128)
-		listFrame.Position = UDim2.fromOffset(8, 40)
-		listFrame.BackgroundTransparency = 1
-		listFrame.BorderSizePixel = 0
-		listFrame.ScrollBarThickness = 2
-		listFrame.ScrollBarImageColor3 = Theme.Accent
-		listFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
-		listFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
-		listFrame.Parent = container
-
-		local listLayout = Instance.new("UIListLayout")
-		listLayout.Padding = UDim.new(0, 4)
-		listLayout.Parent = listFrame
-
-		local function getExpandedHeight()
-			local rows = math.min(#currentOptions, 4)
-			return 44 + math.max(rows, 1) * 32
-		end
-
-		local function updateHeaderText()
-			valLbl.Text = formatSummary() .. (open and "  ^" or "  v")
-		end
-
-		local function refreshButtonVisuals()
-			for opt, btn in pairs(optionButtons) do
-				local isPicked = selectedMap[opt] == true
-				btn.BackgroundColor3 = isPicked and Theme.AccentDim or Theme.Bg
-				btn.Text = (isPicked and "  [x] " or "  [ ] ") .. opt
-			end
-		end
-
-		local function setOpen(state: boolean)
-			open = state
-			updateHeaderText()
-			tween(container, { Size = UDim2.new(1, 0, 0, open and getExpandedHeight() or 38) })
-		end
-
-		local function rebuildOptions(newOptions: { string }, keepSelected: boolean?)
-			currentOptions = table.clone(newOptions)
-			if not keepSelected then
-				table.clear(selectedMap)
-			else
-				local validSet: { [string]: boolean } = {}
-				for _, opt in ipairs(currentOptions) do
-					validSet[opt] = true
-				end
-				for k in pairs(selectedMap) do
-					if not validSet[k] then
-						selectedMap[k] = nil
-					end
-				end
-			end
-
-			table.clear(optionButtons)
-			for _, child in ipairs(listFrame:GetChildren()) do
-				if child:IsA("TextButton") then
-					child:Destroy()
-				end
-			end
-
-			for _, opt in ipairs(currentOptions) do
-				local isPicked = selectedMap[opt] == true
-				local optBtn = Instance.new("TextButton")
-				optBtn.Size = UDim2.new(1, 0, 0, 28)
-				optBtn.BackgroundColor3 = isPicked and Theme.AccentDim or Theme.Bg
-				optBtn.BorderSizePixel = 0
-				optBtn.Font = Enum.Font.Gotham
-				optBtn.Text = (isPicked and "  [x] " or "  [ ] ") .. opt
-				optBtn.TextColor3 = Theme.Text
-				optBtn.TextSize = 12
-				optBtn.TextXAlignment = Enum.TextXAlignment.Left
-				optBtn.Parent = listFrame
-				optionButtons[opt] = optBtn
-
-				local optCorner = Instance.new("UICorner")
-				optCorner.CornerRadius = UDim.new(0, 5)
-				optCorner.Parent = optBtn
-
-				optBtn.MouseButton1Click:Connect(function()
-					selectedMap[opt] = not selectedMap[opt]
-					if not selectedMap[opt] then
-						selectedMap[opt] = nil
-					end
-					refreshButtonVisuals()
-					updateHeaderText()
-					if callback then
-						task.spawn(callback, getSelectedList())
-					end
-				end)
-			end
-
-			updateHeaderText()
-			if open then
-				tween(container, { Size = UDim2.new(1, 0, 0, getExpandedHeight()) })
-			end
-		end
-
-		rebuildOptions(currentOptions, true)
-		headerBtn.MouseButton1Click:Connect(function()
-			setOpen(not open)
-		end)
-
-		return {
-			SetOptions = rebuildOptions,
-			GetSelected = getSelectedList,
-			SetSelected = function(items: { string })
-				table.clear(selectedMap)
-				for _, item in ipairs(items) do
-					if table.find(currentOptions, item) then
-						selectedMap[item] = true
-					end
-				end
-				refreshButtonVisuals()
-				updateHeaderText()
-				if callback then
-					task.spawn(callback, getSelectedList())
-				end
-			end,
-		}
-	end
-
-	function tab:AddSlider(text: string, min: number, max: number, default: number, callback: (number) -> ())
-		local value = math.clamp(default or min, min, max)
-		local draggingSlider = false
-
-		local card = Instance.new("Frame")
-		card.Size = UDim2.new(1, 0, 0, 52)
-		card.BackgroundColor3 = Theme.Card
-		card.BorderSizePixel = 0
-		card.Parent = page
-
-		local corner = Instance.new("UICorner")
-		corner.CornerRadius = UDim.new(0, 7)
-		corner.Parent = card
-
-		local label = Instance.new("TextLabel")
-		label.Size = UDim2.new(1, -70, 0, 24)
-		label.Position = UDim2.fromOffset(12, 4)
-		label.BackgroundTransparency = 1
-		label.Font = Enum.Font.GothamMedium
-		label.Text = text
-		label.TextColor3 = Theme.Text
-		label.TextSize = 13
-		label.TextXAlignment = Enum.TextXAlignment.Left
-		label.Parent = card
-
-		local valLabel = Instance.new("TextLabel")
-		valLabel.Size = UDim2.fromOffset(50, 24)
-		valLabel.Position = UDim2.new(1, -62, 0, 4)
-		valLabel.BackgroundTransparency = 1
-		valLabel.Font = Enum.Font.GothamBold
-		valLabel.Text = tostring(value)
-		valLabel.TextColor3 = Theme.Accent
-		valLabel.TextSize = 12
-		valLabel.TextXAlignment = Enum.TextXAlignment.Right
-		valLabel.Parent = card
-
-		local track = Instance.new("TextButton")
-		track.Size = UDim2.new(1, -24, 0, 6)
-		track.Position = UDim2.fromOffset(12, 34)
-		track.BackgroundColor3 = Theme.Bg
-		track.BorderSizePixel = 0
-		track.Text = ""
-		track.AutoButtonColor = false
-		track.Parent = card
-
-		local trackCorner = Instance.new("UICorner")
-		trackCorner.CornerRadius = UDim.new(1, 0)
-		trackCorner.Parent = track
-
-		local fill = Instance.new("Frame")
-		fill.Size = UDim2.new((value - min) / (max - min), 0, 1, 0)
-		fill.BackgroundColor3 = Theme.Accent
-		fill.BorderSizePixel = 0
-		fill.Parent = track
-
-		local fillCorner = Instance.new("UICorner")
-		fillCorner.CornerRadius = UDim.new(1, 0)
-		fillCorner.Parent = fill
-
-		local function update(inputX: number)
-			local pct = math.clamp((inputX - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
-			value = math.floor(min + (max - min) * pct + 0.5)
-			valLabel.Text = tostring(value)
-			fill.Size = UDim2.new(pct, 0, 1, 0)
-			if callback then
-				task.spawn(callback, value)
-			end
-		end
-
-		track.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-				draggingSlider = true
-				update(input.Position.X)
-			end
-		end)
-		UserInputService.InputChanged:Connect(function(input)
-			if draggingSlider and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-				update(input.Position.X)
-			end
-		end)
-		UserInputService.InputEnded:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-				draggingSlider = false
-			end
-		end)
-	end
-
-	function tab:AddButton(text: string, callback: () -> ())
-		local btn = Instance.new("TextButton")
-		btn.Size = UDim2.new(1, 0, 0, 36)
-		btn.BackgroundColor3 = Theme.AccentDim
-		btn.BorderSizePixel = 0
-		btn.Font = Enum.Font.GothamSemibold
-		btn.Text = text
-		btn.TextColor3 = Theme.Text
-		btn.TextSize = 13
-		btn.Parent = page
-
-		local corner = Instance.new("UICorner")
-		corner.CornerRadius = UDim.new(0, 7)
-		corner.Parent = btn
-
-		btn.MouseEnter:Connect(function()
-			tween(btn, { BackgroundColor3 = Theme.Accent })
-		end)
-		btn.MouseLeave:Connect(function()
-			tween(btn, { BackgroundColor3 = Theme.AccentDim })
-		end)
-		btn.MouseButton1Click:Connect(function()
-			if callback then
-				task.spawn(callback)
-			end
-		end)
-	end
-
-	return tab
+local function bindWave()
+	local pg = LP:WaitForChild("PlayerGui")
+	local lbl = pg:FindFirstChild("WaveAmount", true)
+	if lbl and lbl:IsA("TextLabel") then hookWave(lbl) end
+	track(pg.DescendantAdded:Connect(function(d)
+		if d.Name == "WaveAmount" and d:IsA("TextLabel") then hookWave(d) end
+	end))
 end
 
-return VortexUI
+-- ============================================================================
+-- 3. UNIT ENCODING (instances can't be saved, so units are stored by position)
+-- ============================================================================
+local function getUnitsFolder(): Instance?
+	for _, n in ipairs({ "Units", "Towers", "PlacedUnits", "Entities" }) do
+		local f = workspace:FindFirstChild(n)
+		if f then return f end
+	end
+	return nil
+end
+
+local function unitCFrame(root: Instance): CFrame?
+	local ref = root:FindFirstChild("U0Model") or root
+	if ref:IsA("Model") then return ref:GetPivot() end
+	if ref:IsA("BasePart") then return ref.CFrame end
+	local p = ref:FindFirstChildWhichIsA("BasePart", true)
+	return p and p.CFrame
+end
+
+local function encodeArg(v)
+	local t = typeof(v)
+	if t == "Vector3" then
+		return { _t = "v3", x = v.X, y = v.Y, z = v.Z }
+	elseif t == "CFrame" then
+		return { _t = "cf", c = { v:GetComponents() } }
+	elseif t == "Instance" then
+		local folder = getUnitsFolder()
+		if folder and v:IsDescendantOf(folder) then
+			local root = v
+			while root.Parent and root.Parent ~= folder do root = root.Parent end
+			local sub, cur = {}, v
+			while cur ~= root do
+				table.insert(sub, 1, cur.Name)
+				cur = cur.Parent
+			end
+			local idx, n = 0, 0
+			for _, c in ipairs(folder:GetChildren()) do
+				if c.Name == root.Name then
+					n += 1
+					if c == root then idx = n end
+				end
+			end
+			local cf = unitCFrame(root)
+			return { _t = "unit", name = root.Name, idx = idx, sub = sub, cf = cf and { cf:GetComponents() } or nil }
+		end
+		return { _t = "nil" }
+	elseif t == "number" or t == "string" or t == "boolean" then
+		return v
+	end
+	return { _t = "nil" }
+end
+
+local function resolveUnit(a): Instance?
+	local folder = getUnitsFolder()
+	if not folder then return nil end
+	local root: Instance? = nil
+
+	if a.cf then
+		local pos = Vector3.new(a.cf[1], a.cf[2], a.cf[3])
+		local best = 8
+		for _, c in ipairs(folder:GetChildren()) do
+			if c.Name == a.name then
+				local cf = unitCFrame(c)
+				if cf then
+					local d = (cf.Position - pos).Magnitude
+					if d < best then best, root = d, c end
+				end
+			end
+		end
+	end
+	if not root and a.idx and a.idx > 0 then
+		local n = 0
+		for _, c in ipairs(folder:GetChildren()) do
+			if c.Name == a.name then
+				n += 1
+				if n == a.idx then root = c break end
+			end
+		end
+	end
+	if not root then root = folder:FindFirstChild(a.name) end
+	if not root then return nil end
+
+	local cur: Instance? = root
+	for _, n in ipairs(a.sub or {}) do
+		cur = cur and cur:FindFirstChild(n)
+	end
+	return cur
+end
+
+local function decodeArg(a)
+	if type(a) ~= "table" then return a end
+	local t = a._t
+	if t == nil then
+		if #a == 3 and type(a[1]) == "number" then return Vector3.new(a[1], a[2], a[3]) end
+		if #a == 12 and type(a[1]) == "number" then return CFrame.new(table.unpack(a, 1, 12)) end
+	end
+	if t == "v3" then
+		return Vector3.new(
+			tonumber(a.x or a[1] or a["1"]) or 0,
+			tonumber(a.y or a[2] or a["2"]) or 0,
+			tonumber(a.z or a[3] or a["3"]) or 0
+		)
+	end
+	if t == "cf" then
+		local c = a.c or a
+		local n = {}
+		for k = 1, 12 do
+			n[k] = tonumber(c[k] or c[tostring(k)]) or ((k == 4 or k == 8 or k == 12) and 1 or 0)
+		end
+		return CFrame.new(table.unpack(n, 1, 12))
+	end
+	if t == "unit" then return resolveUnit(a) end
+	return nil
+end
+
+-- ============================================================================
+-- 3b. SETTINGS, SESSION STATS & DISCORD WEBHOOK
+-- ============================================================================
+local SETTINGS_FILE = "VortexMacro_settings.json"
+local httpRequest = (syn and syn.request) or (http and http.request) or http_request or request or (fluxus and fluxus.request)
+local Stats = { runs = 0, wins = 0, losses = 0, winTime = 0, winTimed = 0, start = os.clock(), totals = {} }
+local lastRewardAt = -math.huge
+
+local function fmtTime(sec: number): string
+	sec = math.max(0, math.floor(sec + 0.5))
+	local h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
+	if h > 0 then return string.format("%d:%02d:%02d", h, m, s) end
+	return string.format("%02d:%02d", m, s)
+end
+
+local function winRateText(): string
+	local decided = Stats.wins + Stats.losses
+	if decided == 0 then return "--" end
+	return string.format("%d%%", math.floor(Stats.wins / decided * 100 + 0.5))
+end
+
+local function sessionText(): string
+	if Stats.runs == 0 then return "Session: no runs yet" end
+	local avg = Stats.winTimed > 0 and (" | Avg win " .. fmtTime(Stats.winTime / Stats.winTimed)) or ""
+	return string.format("Session: %d runs | W %d L %d%s", Stats.runs, Stats.wins, Stats.losses, avg)
+end
+
+local function saveSettings()
+	if type(writefile) ~= "function" then return end
+	local ok, enc = pcall(HttpService.JSONEncode, HttpService, {
+		lastFile = Macro.FileName, webhook = Macro.Webhook, webhookOn = Macro.WebhookOn,
+		loop = Macro.Loop, auto2x = Macro.Auto2x, autoSaveFinal = Macro.AutoSaveFinal,
+	})
+	if ok then pcall(writefile, SETTINGS_FILE, enc) end
+end
+
+local function isShown(g: Instance): boolean
+	local cur: Instance? = g
+	while cur and cur ~= game do
+		if cur:IsA("GuiObject") and not cur.Visible then return false end
+		if cur:IsA("ScreenGui") and not cur.Enabled then return false end
+		cur = cur.Parent
+	end
+	return true
+end
+
+local WIN_WORDS = { "victory", "you won", "mission complete" }
+local LOSS_WORDS = { "defeat", "game over", "you lost", "mission failed" }
+
+-- reads the on-screen result banner ("win" / "loss" / nil if it can't tell)
+local function detectResult(): string?
+	local pg = LP:FindFirstChild("PlayerGui")
+	if not pg then return nil end
+	local win, loss = false, false
+	for _, d in ipairs(pg:GetDescendants()) do
+		if d:IsA("TextLabel") and d.Text ~= "" and #d.Text < 60
+			and not d:FindFirstAncestor("VortexRecorderGui") and isShown(d) then
+			local txt = d.Text:lower()
+			for _, k in ipairs(WIN_WORDS) do
+				if txt:find(k, 1, true) then win = true end
+			end
+			for _, k in ipairs(LOSS_WORDS) do
+				if txt:find(k, 1, true) then loss = true end
+			end
+		end
+	end
+	if win and not loss then return "win" end
+	if loss and not win then return "loss" end
+	return nil
+end
+
+local function validWebhook(u): boolean
+	if type(u) ~= "string" then return false end
+	local host = u:match("^https://([%w%.]+)/api/webhooks/%d+/")
+	return host == "discord.com" or host == "discordapp.com" or host == "ptb.discord.com" or host == "canary.discord.com"
+end
+
+local function postWebhook(payload): (boolean, string)
+	if not httpRequest then return false, "executor has no request()" end
+	if not validWebhook(Macro.Webhook) then return false, "invalid webhook URL" end
+	local okEnc, json = pcall(HttpService.JSONEncode, HttpService, payload)
+	if not okEnc then return false, "JSONEncode failed" end
+	for attempt = 1, 2 do
+		local ok, res = pcall(httpRequest, {
+			Url = Macro.Webhook, Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" }, Body = json,
+		})
+		if not ok then return false, tostring(res) end
+		local code = (type(res) == "table" and res.StatusCode) or 0
+		if code >= 200 and code < 300 then return true, "OK" end
+		if code == 429 and attempt == 1 then
+			local wait = 2
+			local okB, body = pcall(HttpService.JSONDecode, HttpService, res.Body or "")
+			if okB and type(body) == "table" and tonumber(body.retry_after) then
+				wait = math.clamp(body.retry_after, 0.5, 10)
+			end
+			task.wait(wait)
+		else
+			return false, "HTTP " .. tostring(code)
+		end
+	end
+	return false, "HTTP 429"
+end
+
+local function cut(s: string): string
+	if s == "" then s = "None" end
+	return #s > 1000 and (s:sub(1, 997) .. "...") or s
+end
+
+local function buildRunPayload(outcome, guessed, elapsed, entries, peak, maxW)
+	local title, color
+	if outcome == "win" then
+		title, color = "✅ Victory", 0x2ECC71
+	elseif outcome == "loss" then
+		title, color = "❌ Defeat", 0xE74C3C
+	else
+		title, color = "🏁 Game finished", 0x95A5A6
+	end
+	if guessed then title ..= " (guess)" end
+
+	local rewardLines = {}
+	for _, e in ipairs(entries) do
+		table.insert(rewardLines, string.format("%s x%s", e[1], fmt(e[2])))
+	end
+	local totals = {}
+	for label, amt in pairs(Stats.totals) do table.insert(totals, { label, amt }) end
+	table.sort(totals, function(a, b) return a[1] < b[1] end)
+	local totalLines = {}
+	for _, e in ipairs(totals) do
+		table.insert(totalLines, string.format("%s x%s", e[1], fmt(e[2])))
+	end
+
+	local waveText = (peak and peak > 0) and (maxW and (peak .. "/" .. maxW) or tostring(peak)) or "--"
+	local avg = Stats.winTimed > 0 and fmtTime(Stats.winTime / Stats.winTimed) or "--"
+
+	return {
+		username = "Vortex Macro",
+		embeds = { {
+			title = title,
+			color = color,
+			timestamp = DateTime.now():ToIsoDate(),
+			fields = {
+				{ name = "⏱ Time", value = elapsed and fmtTime(elapsed) or "--", inline = true },
+				{ name = "🔁 Run", value = "#" .. Stats.runs, inline = true },
+				{ name = "🌊 Wave", value = waveText, inline = true },
+				{ name = "📊 Session", value = string.format("W %d / L %d | Win rate %s | Avg win %s",
+					Stats.wins, Stats.losses, winRateText(), avg), inline = false },
+				{ name = "🎁 Rewards", value = cut(table.concat(rewardLines, "\n")), inline = false },
+				{ name = "💰 Session totals", value = cut(table.concat(totalLines, "\n")), inline = false },
+			},
+			footer = { text = LP.Name .. " • session " .. fmtTime(os.clock() - Stats.start) },
+		} },
+	}
+end
+
+local function sendTestWebhook(): (boolean, string)
+	return postWebhook({
+		username = "Vortex Macro",
+		embeds = { {
+			title = "🔔 Webhook connected",
+			description = "Vortex Macro will post here at the end of every game.",
+			color = 0x5865F2,
+			fields = { { name = "Session", value = sessionText(), inline = false } },
+			footer = { text = LP.Name },
+		} },
+	})
+end
+
+-- called (from the hook) with the table the game gets back from GetRewardsCollectedData
+local function onRewards(rewards)
+	if not State.Alive then return end
+	local now = os.clock()
+	if now - lastRewardAt < 10 then return end -- the game may ask more than once
+	lastRewardAt = now
+
+	local elapsed = Macro.RoundStart and (now - Macro.RoundStart) or nil
+	local peak, maxW = Macro.PeakWave, Macro.RoundMax
+	Macro.RoundStart = nil
+
+	task.wait(0.6) -- let the result banner appear before reading it
+	local outcome = detectResult()
+	local guessed = false
+	if not outcome and peak and peak > 0 and maxW and maxW > 0 then
+		outcome = (peak >= maxW) and "win" or "loss"
+		guessed = true
+	end
+
+	Stats.runs += 1
+	if outcome == "win" then
+		Stats.wins += 1
+		if elapsed then
+			Stats.winTime += elapsed
+			Stats.winTimed += 1
+		end
+	elseif outcome == "loss" then
+		Stats.losses += 1
+	end
+
+	local entries = {}
+	if type(rewards) == "table" then
+		for key, e in pairs(rewards) do
+			if type(e) == "table" then
+				local label = tostring(e.currencyType or ((e.rewardType == "item") and e.StringName) or key)
+				local amt = tonumber(e.amount) or 0
+				table.insert(entries, { label, amt })
+				Stats.totals[label] = (Stats.totals[label] or 0) + amt
+			end
+		end
+	end
+	table.sort(entries, function(a, b) return a[1] < b[1] end)
+
+	setStatus(string.format("Run #%d %s in %s", Stats.runs, outcome and outcome:upper() or "ENDED",
+		elapsed and fmtTime(elapsed) or "--"))
+	hud()
+
+	if Macro.WebhookOn then
+		local ok, msg = postWebhook(buildRunPayload(outcome, guessed, elapsed, entries, peak, maxW))
+		if not ok then setStatus("Webhook failed: " .. msg) end
+	end
+end
+
+-- ============================================================================
+-- 4. RECORDING VIA __namecall HOOK
+-- ============================================================================
+local function record(kind: string, args, before: number?, t: number, res)
+	if not (State.Alive and Macro.Recording) then return end
+
+	-- confirm the call succeeded by watching for the Yen drop (same rule as v1)
+	if before ~= nil then
+		local deadline = os.clock() + 0.5
+		while os.clock() < deadline and not (Macro.Yen and Macro.Yen < before) do
+			task.wait(0.03)
+		end
+		if not (Macro.Yen and Macro.Yen < before) then return end
+	else
+		-- Yen unknown: fall back to the server's reply so errors/rejections aren't recorded
+		local r1, r2 = res and res[1], res and res[2]
+		if r1 == false then return end
+		if type(r1) == "string" and (r1:find("attempt to", 1, true) or r1:find(":%d+:")) then return end
+		if type(r2) == "string" and r2 ~= "" then return end
+	end
+
+	local enc = {}
+	for i = 1, args.n do enc[i] = encodeArg(args[i]) end
+	local need = (before and Macro.Yen) and (before - Macro.Yen) or nil
+	local gap = math.clamp(t - Macro.LastClock, 0.05, 25)
+	Macro.LastClock = t
+
+	table.insert(Macro.Steps, { kind = kind, args = enc, need = need, wave = Macro.Wave, wait = gap })
+	local first = args[1]
+	setStatus(string.format("Step #%d %s | Need %s Yen", #Macro.Steps, kind:upper(),
+		fmt(need)) .. (kind == "place" and type(args[2]) == "string" and (" | " .. args[2]) or ""))
+	hud()
+end
+
+if HAS_HOOK then
+	local old
+	old = hookmetamethod(game, "__namecall", newc(function(self, ...)
+		if not State.Alive or checkcaller() then
+			return old(self, ...)
+		end
+		local method = getnamecallmethod()
+		if method ~= "InvokeServer" and method ~= "FireServer" then
+			return old(self, ...)
+		end
+		local name = self.Name
+
+		-- end-of-game rewards (webhook + session stats), independent of recording
+		if name == "GetRewardsCollectedData" and method == "InvokeServer" then
+			local res = table.pack(old(self, ...))
+			task.spawn(onRewards, res[1])
+			return table.unpack(res, 1, res.n)
+		end
+
+		local kind = WATCH[name]
+		if (kind ~= "place" and kind ~= "upgrade") or not Macro.Recording or Macro.Playing then
+			return old(self, ...)
+		end
+
+		Remotes[kind] = self
+		local args = table.pack(...)
+		local before, t = Macro.Yen, os.clock()
+		local res = table.pack(old(self, ...))
+		task.spawn(record, kind, args, before, t, res)
+		return table.unpack(res, 1, res.n)
+	end))
+end
+
+-- ============================================================================
+-- 5. SAVE / LOAD
+-- ============================================================================
+local function sanitize(raw): string
+	local s = tostring(raw or ""):gsub("^%s+", ""):gsub("%s+$", ""):gsub('[\\/:*?"<>|]', "_")
+	if s == "" then s = DEFAULT_FILE end
+	if not s:match("%.json$") then s ..= ".json" end
+	return s
+end
+
+local function listSavedMacros(): { string }
+	local out = {}
+	if type(listfiles) == "function" and (type(isfolder) ~= "function" or isfolder(FOLDER)) then
+		local ok, files = pcall(listfiles, FOLDER)
+		if ok and type(files) == "table" then
+			for _, f in ipairs(files) do
+				local name = tostring(f):match("([^/\\]+)$")
+				if name and name:match("%.json$") then table.insert(out, name) end
+			end
+		end
+	end
+	if #out == 0 then table.insert(out, sanitize(Macro.FileName)) end
+	table.sort(out)
+	return out
+end
+
+-- converts a v1 step into the v2 shape so old macros still load
+local function fromLegacy(s)
+	local need = s.requiredYen
+		or (type(s.yenDelta) == "number" and s.yenDelta < 0 and -s.yenDelta or nil)
+		or s.yen
+	if s.kind == "place" then
+		local p = s.pos or { 0, 0, 0 }
+		local slot = tostring(s.slot or "1")
+		return {
+			kind = "place", need = need, wave = s.wave, wait = s.delayAfter or 0.35,
+			args = { tonumber(slot) or slot, s.unitId or "", s.modelId or s.unitId or "",
+				{ _t = "v3", x = p[1], y = p[2], z = p[3] } },
+		}
+	end
+	return {
+		kind = "upgrade", need = need, wave = s.wave, wait = s.delayAfter or 0.35,
+		args = { { _t = "unit", name = s.unitId or s.unitName, idx = s.idIndex, sub = { "U0Model" }, cf = s.unitCFrame },
+			s.path or s.upgradeArg or 1 },
+	}
+end
+
+-- counts place steps whose position can't be rebuilt (would send nil to the server)
+local function badPlaceCount(steps): number
+	local bad = 0
+	for _, s in ipairs(steps) do
+		if type(s) == "table" and s.kind == "place" and decodeArg((s.args or {})[4]) == nil then
+			bad += 1
+		end
+	end
+	return bad
+end
+
+function Macro:Save(name: string?)
+	if type(writefile) ~= "function" then
+		setStatus("Executor missing writefile()")
+		return false
+	end
+	if type(makefolder) == "function" and type(isfolder) == "function" and not isfolder(FOLDER) then
+		pcall(makefolder, FOLDER)
+	end
+	local file = sanitize(name or self.FileName)
+	self.FileName = file
+	local path = FOLDER .. "/" .. file
+	local okEnc, encoded = pcall(HttpService.JSONEncode, HttpService, {
+		version = VERSION, savedAt = os.time(), stepCount = #self.Steps, steps = self.Steps,
+	})
+	if not okEnc then setStatus("JSONEncode failed") return false end
+	local okWr, err = pcall(writefile, path, encoded)
+	if not okWr then setStatus("writefile failed: " .. tostring(err)) return false end
+	local okV, back = pcall(HttpService.JSONDecode, HttpService, encoded)
+	local bad = (okV and type(back) == "table" and type(back.steps) == "table") and badPlaceCount(back.steps) or -1
+	if bad > 0 then
+		setStatus(string.format("Saved %s, BUT %d place steps lost their position in the file", path, bad))
+	elseif bad < 0 then
+		setStatus(string.format("Saved %s (%d steps, could not verify)", path, #self.Steps))
+	else
+		setStatus(string.format("Saved %s (%d steps, verified)", path, #self.Steps))
+	end
+	saveSettings()
+	return true
+end
+
+function Macro:Load(name: string?)
+	if type(readfile) ~= "function" then setStatus("Executor missing readfile()") return false end
+	local file = sanitize(name or self.FileName)
+	self.FileName = file
+	local path = FOLDER .. "/" .. file
+	if type(isfile) == "function" and not isfile(path) then setStatus("Not found: " .. path) return false end
+	local okRd, raw = pcall(readfile, path)
+	if not okRd then setStatus("readfile failed") return false end
+	local okDec, data = pcall(HttpService.JSONDecode, HttpService, raw)
+	if not okDec or type(data) ~= "table" then setStatus("JSONDecode failed") return false end
+
+	local steps = type(data.steps) == "table" and data.steps or data
+	local out = {}
+	for _, s in ipairs(steps) do
+		table.insert(out, s.args and s or fromLegacy(s))
+	end
+	self.Steps = out
+	local bad = badPlaceCount(out)
+	if bad > 0 then
+		setStatus(string.format("Loaded %d steps from %s, but %d place steps have no position: re-record this macro",
+			#out, path, bad))
+	else
+		setStatus(string.format("Loaded %d steps from %s", #out, path))
+	end
+	hud()
+	saveSettings()
+	return true
+end
+
+-- ============================================================================
+-- 6. RECORD / PLAY
+-- ============================================================================
+function Macro:StartRecording()
+	if not HAS_HOOK then
+		setStatus("hookmetamethod/getnamecallmethod/checkcaller not supported by this executor")
+		return
+	end
+	table.clear(self.Steps)
+	self.LastClock = os.clock()
+	self.AutoSaved = false
+	self.Recording = true
+	setStatus("Recording ON (start Yen: " .. fmt(self.Yen) .. ")")
+	stateChanged()
+	hud()
+end
+
+function Macro:StopRecording()
+	self.Recording = false
+	setStatus(string.format("Recording OFF (%d steps)", #self.Steps))
+	stateChanged()
+end
+
+function Macro:Stop()
+	self.Token += 1
+	self.Playing = false
+	stateChanged()
+end
+
+local function sleep(sec: number, token: number): boolean
+	local t0 = os.clock()
+	while os.clock() - t0 < sec do
+		if Macro.Token ~= token then return false end
+		task.wait(0.03)
+	end
+	return Macro.Token == token
+end
+
+-- this session's unit IDs for a slot (they can differ from the ones recorded)
+local function getSlotIds(slotKey: string): (string?, string?)
+	local ok, u, m = pcall(function()
+		local mods = LP:FindFirstChild("UnitsSlotModifiers")
+		local slotObj = mods and mods:FindFirstChild(tostring(slotKey))
+		if not slotObj then return nil, nil end
+		local function readField(name: string): string?
+			local ch = slotObj:FindFirstChild(name, true)
+			if ch and ch:IsA("ValueBase") then
+				local v = tostring(ch.Value or "")
+				if v ~= "" then return v end
+			end
+			local attr = slotObj:GetAttribute(name)
+			if attr ~= nil and tostring(attr) ~= "" then return tostring(attr) end
+			return nil
+		end
+		return readField("UnitID"), readField("UnitModelID")
+	end)
+	if ok then return u, m end
+	return nil, nil
+end
+
+function Macro:RunStep(i: number, step)
+	local label = string.format("Step %d/%d %s", i, #self.Steps, tostring(step.kind):upper())
+	local remote = getRemote(step.kind)
+	if not remote then return setStatus(label .. ": remote missing") end
+
+	local a = step.args or {}
+	local n = #a
+	local dec = {}
+	for k = 1, n do dec[k] = decodeArg(a[k]) end
+	if step.kind == "upgrade" and dec[1] == nil then
+		return setStatus(label .. ": unit not found")
+	end
+	if step.kind == "place" and dec[4] == nil then
+		return setStatus(label .. ": position missing in macro, re-record it")
+	end
+
+	local uid = step.kind == "place" and type(a[2]) == "string" and a[2] or nil
+	if uid and uid ~= "" and self.Capped[uid] then
+		return setStatus(label .. ": skipped (unit capped)")
+	end
+
+	local _, r1, r2 = callRemote(remote, table.unpack(dec, 1, n))
+
+	-- server errored on the recorded IDs: retry once with this session's slot IDs
+	if step.kind == "place" and type(r1) == "string" and (r1:find("attempt to", 1, true) or r1:find(":%d+:")) then
+		local liveU, liveM = getSlotIds(tostring(a[1]))
+		if liveU and (liveU ~= dec[2] or (liveM and liveM ~= dec[3])) then
+			dec[2], dec[3] = liveU, liveM or dec[3]
+			uid = liveU
+			_, r1, r2 = callRemote(remote, table.unpack(dec, 1, n))
+		end
+	end
+	local reason = tostring(r2 or ""):lower()
+	if reason:find("restarting", 1, true) then
+		table.clear(self.Capped)
+	elseif reason:find("cannot place more", 1, true) then
+		if uid and uid ~= "" then self.Capped[uid] = true end
+	else
+		setStatus(string.format("%s (%s) [Need %s Yen]", label, tostring(r1), fmt(step.need)))
+	end
+end
+
+function Macro:Play()
+	if #self.Steps == 0 then setStatus("No steps to play") return end
+	self.Token += 1
+	local token = self.Token
+	self.Playing = true
+	table.clear(self.Capped)
+	setStatus(string.format("Playing %d steps...", #self.Steps))
+	stateChanged()
+
+	task.spawn(function()
+		for i, step in ipairs(self.Steps) do
+			if self.Token ~= token then return end
+			if not sleep(math.clamp(tonumber(step.wait) or 0.35, 0.05, 10), token) then return end
+
+			local need = tonumber(step.need)
+			if need and need > 0 then
+				local t0 = os.clock()
+				while self.Token == token and self.Yen and self.Yen < need and os.clock() - t0 < 6 do
+					setStatus(string.format("Step %d/%d need %s Yen (have %s)", i, #self.Steps, fmt(need), fmt(self.Yen)))
+					task.wait(0.1)
+				end
+				if self.Token ~= token then return end
+			end
+			self:RunStep(i, step)
+		end
+		if self.Token == token then
+			self.Playing = false
+			setStatus("Playback finished")
+			stateChanged()
+		end
+	end)
+end
+
+-- restore toggles / webhook / last-used macro (so re-joining a map needs no setup)
+local function loadSettings()
+	if type(readfile) ~= "function" or type(isfile) ~= "function" or not isfile(SETTINGS_FILE) then return end
+	local okRd, raw = pcall(readfile, SETTINGS_FILE)
+	if not okRd then return end
+	local okDec, d = pcall(HttpService.JSONDecode, HttpService, raw)
+	if not okDec or type(d) ~= "table" then return end
+	if type(d.webhook) == "string" then Macro.Webhook = d.webhook end
+	if type(d.webhookOn) == "boolean" then Macro.WebhookOn = d.webhookOn end
+	if type(d.loop) == "boolean" then Macro.Loop = d.loop end
+	if type(d.auto2x) == "boolean" then Macro.Auto2x = d.auto2x end
+	if type(d.autoSaveFinal) == "boolean" then Macro.AutoSaveFinal = d.autoSaveFinal end
+	if type(d.lastFile) == "string" and d.lastFile ~= "" then
+		Macro.FileName = sanitize(d.lastFile)
+		if Macro:Load() then setStatus("Auto-loaded " .. Macro.FileName) end
+	end
+end
+loadSettings()
+
+-- ============================================================================
+-- 7. UI
+-- ============================================================================
+local C = {
+	bg = Color3.fromRGB(15, 16, 24), field = Color3.fromRGB(22, 24, 36), dark = Color3.fromRGB(32, 35, 52),
+	accent = Color3.fromRGB(98, 46, 182), stroke = Color3.fromRGB(165, 85, 255),
+	green = Color3.fromRGB(42, 168, 108), red = Color3.fromRGB(218, 68, 96), blue = Color3.fromRGB(42, 118, 168),
+	text = Color3.fromRGB(242, 244, 255), dim = Color3.fromRGB(165, 173, 205), ok = Color3.fromRGB(115, 232, 165),
+}
+
+local function new(class: string, props, parent)
+	local i = Instance.new(class)
+	for k, v in pairs(props) do i[k] = v end
+	i.Parent = parent
+	return i
+end
+local function round(i, r) new("UICorner", { CornerRadius = UDim.new(0, r or 6) }, i) end
+
+task.spawn(function()
+	local pg = LP:WaitForChild("PlayerGui", 15)
+	if not pg then return end
+	local host = pg
+	if type(gethui) == "function" then
+		local ok, h = pcall(gethui)
+		if ok and h then host = h end
+	end
+	for _, p in ipairs({ pg, host }) do
+		local old = p:FindFirstChild("VortexRecorderGui")
+		if old then old:Destroy() end
+	end
+
+	local gui = new("ScreenGui", { Name = "VortexRecorderGui", ResetOnSpawn = false }, host)
+
+	local panel = new("Frame", {
+		Size = UDim2.fromOffset(350, 470), Position = UDim2.new(0, 16, 0.5, -235),
+		BackgroundColor3 = C.bg, BorderSizePixel = 0,
+	}, gui)
+	round(panel, 10)
+	new("UIStroke", { Color = C.stroke, Thickness = 1.4 }, panel)
+
+	local header = new("TextLabel", {
+		Size = UDim2.new(1, -44, 0, 36), Position = UDim2.new(0, 10, 0, 0), BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left,
+		Text = "VORTEX MACRO v2" .. (HAS_HOOK and "  (hook)" or "  (NO HOOK)"), Active = true,
+	}, panel)
+
+	-- dragging
+	local dragging, dragStart, startPos = false, nil, nil
+	track(header.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dragging, dragStart, startPos = true, i.Position, panel.Position
+			local c
+			c = i.Changed:Connect(function()
+				if i.UserInputState == Enum.UserInputState.End then
+					dragging = false
+					c:Disconnect()
+				end
+			end)
+		end
+	end))
+	track(UserInputService.InputChanged:Connect(function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+			local d = i.Position - dragStart
+			panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end))
+
+	local exitBtn = new("TextButton", {
+		Size = UDim2.fromOffset(26, 24), Position = UDim2.new(1, -34, 0, 6), BackgroundColor3 = C.dark,
+		Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = Color3.fromRGB(238, 82, 108), Text = "X",
+	}, panel)
+	round(exitBtn)
+
+	local list = new("ScrollingFrame", {
+		Size = UDim2.new(1, -16, 1, -86), Position = UDim2.new(0, 8, 0, 40), BackgroundTransparency = 1,
+		BorderSizePixel = 0, ScrollBarThickness = 3, AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		CanvasSize = UDim2.new(), 
+	}, panel)
+	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, list)
+
+	local order = 0
+	local function nextOrder() order += 1 return order end
+
+	local function label(text, color)
+		local l = new("TextLabel", {
+			Size = UDim2.new(1, -4, 0, 22), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium,
+			TextSize = 11, TextColor3 = color, Text = text, LayoutOrder = nextOrder(),
+		}, list)
+		round(l)
+		return l
+	end
+	local function button(text, color, cb)
+		local b = new("TextButton", {
+			Size = UDim2.new(1, -4, 0, 30), BackgroundColor3 = color, Font = Enum.Font.GothamBold,
+			TextSize = 11, TextColor3 = Color3.new(1, 1, 1), Text = text, LayoutOrder = nextOrder(),
+		}, list)
+		round(b)
+		track(b.MouseButton1Click:Connect(function() pcall(cb) end))
+		return b
+	end
+	local function toggle(text, key, onChange)
+		local b
+		local function paint()
+			b.Text = text .. ": " .. (Macro[key] and "ON" or "OFF")
+			b.BackgroundColor3 = Macro[key] and C.accent or C.dark
+		end
+		b = button(text, C.dark, function()
+			Macro[key] = not Macro[key]
+			paint()
+			if onChange then onChange(Macro[key]) end
+			saveSettings()
+		end)
+		paint()
+		return b
+	end
+
+	local hudLbl = label("Yen: -- | Wave: -- | Steps: 0", C.dim)
+	local nextLbl = label("Next Step Need: -- Yen", Color3.fromRGB(195, 165, 255))
+
+	local fileBox = new("TextBox", {
+		Size = UDim2.new(1, -4, 0, 28), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium, TextSize = 11,
+		TextColor3 = C.text, PlaceholderText = "JSON filename (VortexMacros/)", Text = Macro.FileName,
+		ClearTextOnFocus = false, LayoutOrder = nextOrder(),
+	}, list)
+	round(fileBox)
+	track(fileBox.FocusLost:Connect(function() Macro.FileName = fileBox.Text end))
+
+	-- dropdown
+	local selectBtn
+	local dropdown = new("ScrollingFrame", {
+		Size = UDim2.new(1, -4, 0, 96), BackgroundColor3 = C.field, ScrollBarThickness = 3, BorderSizePixel = 0,
+		AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), Visible = false,
+		LayoutOrder = nextOrder() + 1, -- sits right after the select button
+	}, list)
+	round(dropdown)
+	new("UIListLayout", { Padding = UDim.new(0, 3) }, dropdown)
+
+	local function rebuildDropdown()
+		for _, ch in ipairs(dropdown:GetChildren()) do
+			if ch:IsA("TextButton") then ch:Destroy() end
+		end
+		for _, fname in ipairs(listSavedMacros()) do
+			local item = new("TextButton", {
+				Size = UDim2.new(1, -4, 0, 24), Font = Enum.Font.GothamMedium, TextSize = 10, TextColor3 = C.text,
+				BackgroundColor3 = (fname == Macro.FileName) and C.accent or C.dark, Text = fname,
+			}, dropdown)
+			round(item, 5)
+			item.MouseButton1Click:Connect(function()
+				Macro.FileName = fname
+				fileBox.Text = fname
+				selectBtn.Text = "Select Macro: " .. fname .. " v"
+				dropdown.Visible = false
+				setStatus("Selected macro: " .. fname)
+			end)
+		end
+	end
+	order -= 1 -- reserve: dropdown must come after the select button
+	selectBtn = button("Select Macro: " .. Macro.FileName .. " v", C.dark, function()
+		dropdown.Visible = not dropdown.Visible
+		if dropdown.Visible then rebuildDropdown() end
+	end)
+	order += 1
+
+	local recBtn = button("Record Macro: OFF", C.accent, function()
+		if Macro.Recording then Macro:StopRecording() else Macro:StartRecording() end
+	end)
+	local playBtn = button("Playback Macro (From Step 1)", C.green, function()
+		if Macro.Playing then
+			Macro:Stop()
+			setStatus("Playback stopped")
+		else
+			Macro:Play()
+		end
+	end)
+
+	toggle("Wave 0 -> Start on Wave 1", "Loop")
+	toggle("Auto-Save Final Wave (Rec)", "AutoSaveFinal")
+	toggle("Auto 2x Speed (Once/Round)", "Auto2x", function(on)
+		Macro.Ran2x = false
+		if on and Macro.Wave and Macro.Wave >= 1 then task.spawn(applySpeedOnce) end
+	end)
+
+	button("Save JSON to Workspace", C.accent, function()
+		Macro:Save(fileBox.Text)
+		if dropdown.Visible then rebuildDropdown() end
+	end)
+	button("Load JSON from Workspace", C.dark, function()
+		if Macro:Load(fileBox.Text) then
+			selectBtn.Text = "Select Macro: " .. Macro.FileName .. " v"
+		end
+	end)
+
+	local webhookBox = new("TextBox", {
+		Size = UDim2.new(1, -4, 0, 28), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium, TextSize = 11,
+		TextColor3 = C.text, PlaceholderText = "Discord webhook URL", Text = Macro.Webhook,
+		ClearTextOnFocus = false, LayoutOrder = nextOrder(),
+	}, list)
+	round(webhookBox)
+	track(webhookBox.FocusLost:Connect(function()
+		Macro.Webhook = tostring(webhookBox.Text):match("^%s*(.-)%s*$")
+		saveSettings()
+	end))
+	toggle("Webhook (every game)", "WebhookOn")
+	button("Send Test Webhook", C.blue, function()
+		Macro.Webhook = tostring(webhookBox.Text):match("^%s*(.-)%s*$")
+		saveSettings()
+		task.spawn(function()
+			setStatus("Sending test webhook...")
+			local ok, msg = sendTestWebhook()
+			setStatus(ok and "Test webhook sent" or ("Webhook failed: " .. msg))
+		end)
+	end)
+	local sessLbl = label(sessionText(), C.dim)
+
+	local statusLbl = new("TextLabel", {
+		Size = UDim2.new(1, -16, 0, 28), Position = UDim2.new(0, 8, 1, -34), BackgroundColor3 = C.field,
+		Font = Enum.Font.GothamMedium, TextSize = 10, TextColor3 = C.ok, TextWrapped = true,
+		Text = "Status: " .. Macro.Status,
+	}, panel)
+	round(statusLbl)
+
+	-- UI is driven by callbacks, not a poll loop
+	Macro.OnStatus = function(msg) statusLbl.Text = "Status: " .. msg end
+	Macro.OnState = function()
+		recBtn.Text = Macro.Recording and "Recording: ON (tap to stop)" or "Record Macro: OFF"
+		recBtn.BackgroundColor3 = Macro.Recording and C.red or C.accent
+		playBtn.Text = Macro.Playing and "Stop Playback" or "Playback Macro (From Step 1)"
+	end
+	Macro.OnHud = function()
+		local w, mw = Macro.Wave, Macro.MaxWave
+		local waveText = (w and mw) and (w .. "/" .. mw) or (w and tostring(w)) or "--"
+		hudLbl.Text = string.format("Yen: %s | Wave: %s | Steps: %d", fmt(Macro.Yen), waveText, #Macro.Steps)
+		local s = Macro.Steps[1]
+		nextLbl.Text = s and string.format("Step 1 (%s) Need: %s Yen", tostring(s.kind):upper(), fmt(s.need))
+			or "Next Step Need: -- Yen"
+		sessLbl.Text = sessionText()
+	end
+	Macro.OnHud()
+
+	local function shutdown()
+		State.Alive = false
+		Macro.Recording = false
+		Macro.Auto2x = false
+		Macro.Loop = false
+		Macro:Stop()
+		Macro.OnStatus, Macro.OnState, Macro.OnHud = nil, nil, nil
+		for _, c in ipairs(Conns) do pcall(function() c:Disconnect() end) end
+		if gui.Parent then gui:Destroy() end
+	end
+	genv.VortexMacroShutdown = shutdown
+	track(exitBtn.MouseButton1Click:Connect(shutdown))
+
+	if not HAS_HOOK then
+		setStatus("Executor lacks hookmetamethod/getnamecallmethod/checkcaller: recording disabled")
+	end
+end)
+
+task.spawn(function()
+	while State.Alive do
+		if not (YenSrc and YenSrc:IsDescendantOf(game)) then
+			pcall(bindYen)
+		end
+		task.wait(3)
+	end
+end)
+task.spawn(bindWave)
