@@ -67,7 +67,6 @@ local Macro = {
 	Yen = nil, Wave = nil, MaxWave = nil,
 	Steps = {}, Capped = {},
 	Webhook = "", WebhookOn = false,
-	AntiAFK = true, Boost = false, NoRender = false, FpsCap = 0,
 	NewRound = true, RoundStart = nil, PeakWave = 0, RoundMax = nil,
 	Status = "Ready",
 	OnStatus = nil, OnHud = nil, OnState = nil,
@@ -365,7 +364,6 @@ local function saveSettings()
 	local ok, enc = pcall(HttpService.JSONEncode, HttpService, {
 		lastFile = Macro.FileName, webhook = Macro.Webhook, webhookOn = Macro.WebhookOn,
 		loop = Macro.Loop, auto2x = Macro.Auto2x, autoSaveFinal = Macro.AutoSaveFinal,
-		antiAfk = Macro.AntiAFK, boost = Macro.Boost, fpsCap = Macro.FpsCap,
 	})
 	if ok then pcall(writefile, SETTINGS_FILE, enc) end
 end
@@ -886,9 +884,6 @@ local function loadSettings()
 	if type(d.loop) == "boolean" then Macro.Loop = d.loop end
 	if type(d.auto2x) == "boolean" then Macro.Auto2x = d.auto2x end
 	if type(d.autoSaveFinal) == "boolean" then Macro.AutoSaveFinal = d.autoSaveFinal end
-	if type(d.antiAfk) == "boolean" then Macro.AntiAFK = d.antiAfk end
-	if type(d.boost) == "boolean" then Macro.Boost = d.boost end
-	if type(d.fpsCap) == "number" then Macro.FpsCap = d.fpsCap end
 	if type(d.lastFile) == "string" and d.lastFile ~= "" then
 		Macro.FileName = sanitize(d.lastFile)
 		if Macro:Load() then setStatus("Auto-loaded " .. Macro.FileName) end
@@ -897,167 +892,13 @@ end
 loadSettings()
 
 -- ============================================================================
--- 6b. ANTI-AFK & PERFORMANCE BOOST
--- ============================================================================
-local Extras = {}
-do
-	local RunService = game:GetService("RunService")
-	local Lighting = game:GetService("Lighting")
-	local okVU, VirtualUser = pcall(game.GetService, game, "VirtualUser")
-
-	-- Anti-AFK: answer the idle event the way Roblox expects ------------------
-	local afkConn = nil
-	function Extras.SetAntiAFK(on)
-		Macro.AntiAFK = on and true or false
-		if afkConn then afkConn:Disconnect() afkConn = nil end
-		if not Macro.AntiAFK then return end
-		if type(getconnections) == "function" then
-			pcall(function()
-				for _, c in ipairs(getconnections(LP.Idled)) do
-					pcall(function() c:Disable() end)
-				end
-			end)
-		end
-		afkConn = track(LP.Idled:Connect(function()
-			if okVU and VirtualUser then
-				pcall(function()
-					VirtualUser:CaptureController()
-					VirtualUser:ClickButton2(Vector2.new())
-				end)
-			end
-			setStatus("Anti-AFK: idle kick prevented")
-		end))
-	end
-
-	-- Performance boost: only changes visual properties, remembers originals ---
-	local Orig = setmetatable({}, { __mode = "k" })
-	local origQuality = nil
-	local boostConns = {}
-	local boostToken = 0
-
-	local function setp(inst, prop, val)
-		local rec = Orig[inst]
-		if not rec then
-			rec = {}
-			Orig[inst] = rec
-		end
-		if rec[prop] == nil then
-			local ok, cur = pcall(function() return inst[prop] end)
-			if not ok then return end
-			rec[prop] = cur
-		end
-		pcall(function() inst[prop] = val end)
-	end
-
-	local function strip(inst)
-		if inst:IsA("BasePart") then
-			if inst:IsA("Terrain") then
-				setp(inst, "WaterWaveSize", 0)
-				setp(inst, "WaterWaveSpeed", 0)
-				setp(inst, "WaterReflectance", 0)
-			else
-				setp(inst, "Material", Enum.Material.SmoothPlastic)
-				setp(inst, "Reflectance", 0)
-				setp(inst, "CastShadow", false)
-			end
-		elseif inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam") or inst:IsA("Smoke")
-			or inst:IsA("Fire") or inst:IsA("Sparkles") or inst:IsA("PostEffect") then
-			setp(inst, "Enabled", false)
-		elseif inst:IsA("Decal") or inst:IsA("Texture") then
-			setp(inst, "Transparency", 1)
-		elseif inst:IsA("Atmosphere") then
-			setp(inst, "Density", 0)
-		end
-	end
-
-	local function restoreAll()
-		for inst, props in pairs(Orig) do
-			for prop, val in pairs(props) do
-				pcall(function() inst[prop] = val end)
-			end
-		end
-		table.clear(Orig)
-		if origQuality ~= nil then
-			pcall(function() settings().Rendering.QualityLevel = origQuality end)
-			origQuality = nil
-		end
-	end
-
-	function Extras.SetBoost(on)
-		Macro.Boost = on and true or false
-		boostToken += 1
-		local token = boostToken
-		for _, c in ipairs(boostConns) do c:Disconnect() end
-		table.clear(boostConns)
-
-		if not Macro.Boost then
-			restoreAll()
-			setStatus("Performance boost OFF (restored)")
-			return
-		end
-
-		pcall(function()
-			local r = settings().Rendering
-			if origQuality == nil then origQuality = r.QualityLevel end
-			r.QualityLevel = Enum.QualityLevel.Level01
-		end)
-		setp(Lighting, "GlobalShadows", false)
-		setp(Lighting, "FogEnd", 9e9)
-		for _, d in ipairs(Lighting:GetDescendants()) do strip(d) end
-
-		table.insert(boostConns, track(workspace.DescendantAdded:Connect(strip)))
-		table.insert(boostConns, track(Lighting.DescendantAdded:Connect(strip)))
-
-		task.spawn(function()
-			local n = 0
-			for _, d in ipairs(workspace:GetDescendants()) do
-				if boostToken ~= token or not State.Alive then return end
-				strip(d)
-				n += 1
-				if n % 500 == 0 then task.wait() end
-			end
-			setStatus("Performance boost applied (" .. n .. " objects)")
-		end)
-	end
-
-	function Extras.SetNoRender(on)
-		Macro.NoRender = on and true or false
-		pcall(function() RunService:Set3dRenderingEnabled(not Macro.NoRender) end)
-		setStatus(Macro.NoRender and "3D rendering OFF" or "3D rendering ON")
-	end
-
-	function Extras.SetFps(n)
-		n = math.clamp(tonumber(n) or 0, 0, 1000)
-		Macro.FpsCap = n
-		if type(setfpscap) == "function" then
-			pcall(setfpscap, n > 0 and n or 999)
-		end
-	end
-
-	function Extras.Apply()
-		if Macro.AntiAFK then Extras.SetAntiAFK(true) end
-		if Macro.Boost then Extras.SetBoost(true) end
-		if (Macro.FpsCap or 0) > 0 then Extras.SetFps(Macro.FpsCap) end
-	end
-
-	function Extras.Shutdown()
-		pcall(Extras.SetNoRender, false)
-		pcall(Extras.SetBoost, false)
-		if afkConn then afkConn:Disconnect() afkConn = nil end
-		if (Macro.FpsCap or 0) > 0 and type(setfpscap) == "function" then pcall(setfpscap, 60) end
-	end
-end
-Extras.Apply()
-
--- ============================================================================
--- 7. UI (tabbed: Macro / Library / Webhook / Misc)
+-- 7. UI
 -- ============================================================================
 local C = {
-	bg = Color3.fromRGB(14, 15, 22), side = Color3.fromRGB(19, 20, 31), field = Color3.fromRGB(24, 26, 38),
-	dark = Color3.fromRGB(34, 37, 54), accent = Color3.fromRGB(98, 46, 182), accentDim = Color3.fromRGB(56, 38, 102),
-	stroke = Color3.fromRGB(165, 85, 255), green = Color3.fromRGB(42, 168, 108), red = Color3.fromRGB(218, 68, 96),
-	blue = Color3.fromRGB(42, 118, 168), text = Color3.fromRGB(242, 244, 255), dim = Color3.fromRGB(165, 173, 205),
-	ok = Color3.fromRGB(115, 232, 165), head = Color3.fromRGB(195, 165, 255),
+	bg = Color3.fromRGB(15, 16, 24), field = Color3.fromRGB(22, 24, 36), dark = Color3.fromRGB(32, 35, 52),
+	accent = Color3.fromRGB(98, 46, 182), stroke = Color3.fromRGB(165, 85, 255),
+	green = Color3.fromRGB(42, 168, 108), red = Color3.fromRGB(218, 68, 96), blue = Color3.fromRGB(42, 118, 168),
+	text = Color3.fromRGB(242, 244, 255), dim = Color3.fromRGB(165, 173, 205), ok = Color3.fromRGB(115, 232, 165),
 }
 
 local function new(class: string, props, parent)
@@ -1067,95 +908,6 @@ local function new(class: string, props, parent)
 	return i
 end
 local function round(i, r) new("UICorner", { CornerRadius = UDim.new(0, r or 6) }, i) end
-
-local ords = setmetatable({}, { __mode = "k" })
-local function nextOrd(p)
-	ords[p] = (ords[p] or 0) + 1
-	return ords[p]
-end
-
-local HALF = UDim2.new(0.5, -3, 1, 0)
-
-local function heading(parent, text)
-	return new("TextLabel", {
-		Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 11,
-		TextColor3 = C.head, TextXAlignment = Enum.TextXAlignment.Left, Text = string.upper(text),
-		LayoutOrder = nextOrd(parent),
-	}, parent)
-end
-
-local function label(parent, text, color, h)
-	local l = new("TextLabel", {
-		Size = UDim2.new(1, 0, 0, h or 26), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium, TextSize = 11,
-		TextColor3 = color or C.dim, Text = text, TextXAlignment = Enum.TextXAlignment.Left, TextWrapped = true,
-		LayoutOrder = nextOrd(parent),
-	}, parent)
-	round(l)
-	new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, l)
-	return l
-end
-
-local function row(parent, h)
-	local r = new("Frame", { Size = UDim2.new(1, 0, 0, h or 32), BackgroundTransparency = 1, LayoutOrder = nextOrd(parent) }, parent)
-	new("UIListLayout", {
-		FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder,
-	}, r)
-	return r
-end
-
-local function button(parent, text, color, cb, size)
-	local b = new("TextButton", {
-		Size = size or UDim2.new(1, 0, 0, 32), BackgroundColor3 = color, Font = Enum.Font.GothamBold, TextSize = 12,
-		TextColor3 = Color3.new(1, 1, 1), Text = text, LayoutOrder = nextOrd(parent),
-	}, parent)
-	round(b)
-	track(b.MouseButton1Click:Connect(function() pcall(cb) end))
-	return b
-end
-
-local function toggle(parent, text, key, onChange, size)
-	local b
-	local function paint()
-		b.Text = text .. ": " .. (Macro[key] and "ON" or "OFF")
-		b.BackgroundColor3 = Macro[key] and C.accent or C.dark
-	end
-	b = button(parent, text, C.dark, function()
-		Macro[key] = not Macro[key]
-		paint()
-		if onChange then onChange(Macro[key]) end
-		saveSettings()
-	end, size)
-	b.TextSize = 11
-	paint()
-	return b
-end
-
-local function box(parent, placeholder, default, onDone)
-	local tb = new("TextBox", {
-		Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium, TextSize = 11,
-		TextColor3 = C.text, PlaceholderText = placeholder, Text = default or "", ClearTextOnFocus = false,
-		TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrd(parent),
-	}, parent)
-	round(tb)
-	new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, tb)
-	track(tb.FocusLost:Connect(function() pcall(onDone, tb.Text) end))
-	return tb
-end
-
-local function savedMacroNames(): { string }
-	local out = {}
-	if type(listfiles) == "function" and (type(isfolder) ~= "function" or isfolder(FOLDER)) then
-		local ok, files = pcall(listfiles, FOLDER)
-		if ok and type(files) == "table" then
-			for _, f in ipairs(files) do
-				local name = tostring(f):match("([^/\\]+)$")
-				if name and name:match("%.json$") then table.insert(out, name) end
-			end
-		end
-	end
-	table.sort(out)
-	return out
-end
 
 task.spawn(function()
 	local pg = LP:WaitForChild("PlayerGui", 15)
@@ -1170,38 +922,22 @@ task.spawn(function()
 		if old then old:Destroy() end
 	end
 
-	local gui = new("ScreenGui", { Name = "VortexRecorderGui", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling }, host)
-
-	local cam = workspace.CurrentCamera
-	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
-	local W, H = math.min(600, vp.X - 20), math.min(430, vp.Y - 20)
+	local gui = new("ScreenGui", { Name = "VortexRecorderGui", ResetOnSpawn = false }, host)
 
 	local panel = new("Frame", {
-		Size = UDim2.fromOffset(W, H), Position = UDim2.new(0.5, -W / 2, 0.5, -H / 2),
-		BackgroundColor3 = C.bg, BorderSizePixel = 0, ClipsDescendants = true,
+		Size = UDim2.fromOffset(350, 470), Position = UDim2.new(0, 16, 0.5, -235),
+		BackgroundColor3 = C.bg, BorderSizePixel = 0,
 	}, gui)
 	round(panel, 10)
 	new("UIStroke", { Color = C.stroke, Thickness = 1.4 }, panel)
 
-	-- header ---------------------------------------------------------------
-	local header = new("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = C.side, BorderSizePixel = 0, Active = true }, panel)
-	round(header, 10)
-	new("TextLabel", {
-		Size = UDim2.new(1, -90, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1,
+	local header = new("TextLabel", {
+		Size = UDim2.new(1, -44, 0, 36), Position = UDim2.new(0, 10, 0, 0), BackgroundTransparency = 1,
 		Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left,
-		Text = "VORTEX MACRO v3" .. (HAS_HOOK and "   (hook active)" or "   (NO HOOK)"),
-	}, header)
-	local minBtn = new("TextButton", {
-		Size = UDim2.fromOffset(26, 24), Position = UDim2.new(1, -66, 0, 5), BackgroundColor3 = C.dark,
-		Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = C.text, Text = "-",
-	}, header)
-	round(minBtn)
-	local exitBtn = new("TextButton", {
-		Size = UDim2.fromOffset(26, 24), Position = UDim2.new(1, -34, 0, 5), BackgroundColor3 = C.dark,
-		Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = Color3.fromRGB(238, 82, 108), Text = "X",
-	}, header)
-	round(exitBtn)
+		Text = "VORTEX MACRO v2" .. (HAS_HOOK and "  (hook)" or "  (NO HOOK)"), Active = true,
+	}, panel)
 
+	-- dragging
 	local dragging, dragStart, startPos = false, nil, nil
 	track(header.InputBegan:Connect(function(i)
 		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
@@ -1221,186 +957,145 @@ task.spawn(function()
 			panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
 		end
 	end))
-	track(UserInputService.InputBegan:Connect(function(i, gp)
-		if not gp and i.KeyCode == Enum.KeyCode.RightShift then panel.Visible = not panel.Visible end
-	end))
 
-	-- body: sidebar + pages + status bar ---------------------------------------
-	local body = new("Frame", { Size = UDim2.new(1, 0, 1, -34), Position = UDim2.new(0, 0, 0, 34), BackgroundTransparency = 1 }, panel)
+	local exitBtn = new("TextButton", {
+		Size = UDim2.fromOffset(26, 24), Position = UDim2.new(1, -34, 0, 6), BackgroundColor3 = C.dark,
+		Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = Color3.fromRGB(238, 82, 108), Text = "X",
+	}, panel)
+	round(exitBtn)
 
-	local side = new("Frame", { Size = UDim2.new(0, 112, 1, -30), BackgroundColor3 = C.side, BorderSizePixel = 0 }, body)
-	new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, side)
-	new("UIPadding", { PaddingTop = UDim.new(0, 8), PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }, side)
+	local list = new("ScrollingFrame", {
+		Size = UDim2.new(1, -16, 1, -86), Position = UDim2.new(0, 8, 0, 40), BackgroundTransparency = 1,
+		BorderSizePixel = 0, ScrollBarThickness = 3, AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		CanvasSize = UDim2.new(), 
+	}, panel)
+	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, list)
 
-	local content = new("Frame", { Size = UDim2.new(1, -118, 1, -30), Position = UDim2.new(0, 116, 0, 0), BackgroundTransparency = 1 }, body)
+	local order = 0
+	local function nextOrder() order += 1 return order end
 
-	local statusLbl = new("TextLabel", {
-		Size = UDim2.new(1, -12, 0, 22), Position = UDim2.new(0, 6, 1, -26), BackgroundColor3 = C.field,
-		Font = Enum.Font.GothamMedium, TextSize = 10, TextColor3 = C.ok, TextXAlignment = Enum.TextXAlignment.Left,
-		TextTruncate = Enum.TextTruncate.AtEnd, Text = "Status: " .. Macro.Status,
-	}, body)
-	round(statusLbl)
-	new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, statusLbl)
-
-	local pages, tabBtns = {}, {}
-	local refreshLibrary = function() end
-
-	local function selectTab(name)
-		for n, p in pairs(pages) do p.Visible = (n == name) end
-		for n, b in pairs(tabBtns) do
-			b.BackgroundColor3 = (n == name) and C.accent or C.dark
-			b.TextColor3 = (n == name) and Color3.new(1, 1, 1) or C.dim
-		end
-		if name == "Library" then refreshLibrary() end
+	local function label(text, color)
+		local l = new("TextLabel", {
+			Size = UDim2.new(1, -4, 0, 22), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium,
+			TextSize = 11, TextColor3 = color, Text = text, LayoutOrder = nextOrder(),
+		}, list)
+		round(l)
+		return l
 	end
-
-	for idx, name in ipairs({ "Macro", "Library", "Webhook", "Misc" }) do
+	local function button(text, color, cb)
 		local b = new("TextButton", {
-			Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = C.dark, Font = Enum.Font.GothamBold, TextSize = 12,
-			TextColor3 = C.dim, Text = name, LayoutOrder = idx,
-		}, side)
+			Size = UDim2.new(1, -4, 0, 30), BackgroundColor3 = color, Font = Enum.Font.GothamBold,
+			TextSize = 11, TextColor3 = Color3.new(1, 1, 1), Text = text, LayoutOrder = nextOrder(),
+		}, list)
 		round(b)
-		tabBtns[name] = b
-		local p = new("ScrollingFrame", {
-			Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
-			AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), Visible = false,
-		}, content)
-		new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, p)
-		new("UIPadding", {
-			PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8), PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 12),
-		}, p)
-		pages[name] = p
-		track(b.MouseButton1Click:Connect(function() selectTab(name) end))
+		track(b.MouseButton1Click:Connect(function() pcall(cb) end))
+		return b
+	end
+	local function toggle(text, key, onChange)
+		local b
+		local function paint()
+			b.Text = text .. ": " .. (Macro[key] and "ON" or "OFF")
+			b.BackgroundColor3 = Macro[key] and C.accent or C.dark
+		end
+		b = button(text, C.dark, function()
+			Macro[key] = not Macro[key]
+			paint()
+			if onChange then onChange(Macro[key]) end
+			saveSettings()
+		end)
+		paint()
+		return b
 	end
 
-	-- TAB: Macro -------------------------------------------------------------------
-	local mp = pages.Macro
-	local hudLbl = label(mp, "Yen: -- | Wave: -- | Steps: 0", C.text)
-	local nextLbl = label(mp, "Next Step Need: -- Yen", C.head)
-	local macroSess = label(mp, sessionText(), C.dim)
+	local hudLbl = label("Yen: -- | Wave: -- | Steps: 0", C.dim)
+	local nextLbl = label("Next Step Need: -- Yen", Color3.fromRGB(195, 165, 255))
 
-	local ctl = row(mp)
-	local recBtn = button(ctl, "Record Macro: OFF", C.accent, function()
+	local fileBox = new("TextBox", {
+		Size = UDim2.new(1, -4, 0, 28), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium, TextSize = 11,
+		TextColor3 = C.text, PlaceholderText = "JSON filename (VortexMacros/)", Text = Macro.FileName,
+		ClearTextOnFocus = false, LayoutOrder = nextOrder(),
+	}, list)
+	round(fileBox)
+	track(fileBox.FocusLost:Connect(function() Macro.FileName = fileBox.Text end))
+
+	-- dropdown
+	local selectBtn
+	local dropdown = new("ScrollingFrame", {
+		Size = UDim2.new(1, -4, 0, 96), BackgroundColor3 = C.field, ScrollBarThickness = 3, BorderSizePixel = 0,
+		AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), Visible = false,
+		LayoutOrder = nextOrder() + 1, -- sits right after the select button
+	}, list)
+	round(dropdown)
+	new("UIListLayout", { Padding = UDim.new(0, 3) }, dropdown)
+
+	local function rebuildDropdown()
+		for _, ch in ipairs(dropdown:GetChildren()) do
+			if ch:IsA("TextButton") then ch:Destroy() end
+		end
+		for _, fname in ipairs(listSavedMacros()) do
+			local item = new("TextButton", {
+				Size = UDim2.new(1, -4, 0, 24), Font = Enum.Font.GothamMedium, TextSize = 10, TextColor3 = C.text,
+				BackgroundColor3 = (fname == Macro.FileName) and C.accent or C.dark, Text = fname,
+			}, dropdown)
+			round(item, 5)
+			item.MouseButton1Click:Connect(function()
+				Macro.FileName = fname
+				fileBox.Text = fname
+				selectBtn.Text = "Select Macro: " .. fname .. " v"
+				dropdown.Visible = false
+				setStatus("Selected macro: " .. fname)
+			end)
+		end
+	end
+	order -= 1 -- reserve: dropdown must come after the select button
+	selectBtn = button("Select Macro: " .. Macro.FileName .. " v", C.dark, function()
+		dropdown.Visible = not dropdown.Visible
+		if dropdown.Visible then rebuildDropdown() end
+	end)
+	order += 1
+
+	local recBtn = button("Record Macro: OFF", C.accent, function()
 		if Macro.Recording then Macro:StopRecording() else Macro:StartRecording() end
-	end, HALF)
-	local playBtn = button(ctl, "Playback (From Step 1)", C.green, function()
+	end)
+	local playBtn = button("Playback Macro (From Step 1)", C.green, function()
 		if Macro.Playing then
 			Macro:Stop()
 			setStatus("Playback stopped")
 		else
 			Macro:Play()
 		end
-	end, HALF)
+	end)
 
-	heading(mp, "Automation")
-	toggle(mp, "Wave 0 -> Start on Wave 1", "Loop")
-	toggle(mp, "Auto-Save Final Wave (while recording)", "AutoSaveFinal")
-	toggle(mp, "Auto 2x Speed (once per round)", "Auto2x", function(on)
+	toggle("Wave 0 -> Start on Wave 1", "Loop")
+	toggle("Auto-Save Final Wave (Rec)", "AutoSaveFinal")
+	toggle("Auto 2x Speed (Once/Round)", "Auto2x", function(on)
 		Macro.Ran2x = false
 		if on and Macro.Wave and Macro.Wave >= 1 then task.spawn(applySpeedOnce) end
 	end)
 
-	-- TAB: Library (loaded + saved macros) ---------------------------------------------
-	local lp = pages.Library
-	heading(lp, "Loaded macro")
-	local loadedLbl = label(lp, "", C.text)
-	local nameBox = box(lp, "macro name (saved in VortexMacros/)", Macro.FileName, function(v) Macro.FileName = v end)
-	local lr = row(lp)
-	button(lr, "Save", C.accent, function()
-		Macro:Save(nameBox.Text)
-		nameBox.Text = Macro.FileName
-		refreshLibrary()
-		hud()
-	end, HALF)
-	button(lr, "New / Clear steps", C.dark, function()
-		if Macro.Playing then Macro:Stop() end
-		table.clear(Macro.Steps)
-		setStatus("Cleared all steps")
-		hud()
-	end, HALF)
-	heading(lp, "Saved macros")
-	button(lp, "Refresh list", C.dark, function() refreshLibrary() end)
-	local libList = new("Frame", {
-		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
-		LayoutOrder = nextOrd(lp),
-	}, lp)
-	new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, libList)
-
-	refreshLibrary = function()
-		for _, ch in ipairs(libList:GetChildren()) do
-			if ch:IsA("Frame") then ch:Destroy() end
-		end
-		local names = savedMacroNames()
-		if #names == 0 then
-			local empty = new("Frame", { Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, LayoutOrder = 1 }, libList)
-			new("TextLabel", {
-				Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 11,
-				TextColor3 = C.dim, TextXAlignment = Enum.TextXAlignment.Left, Text = "No saved macros yet.",
-			}, empty)
-			return
-		end
-		for i, name in ipairs(names) do
-			local isLoaded = (name == Macro.FileName)
-			local r = new("Frame", {
-				Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = isLoaded and C.accentDim or C.field, LayoutOrder = i,
-			}, libList)
-			round(r)
-			new("TextLabel", {
-				Size = UDim2.new(1, -140, 1, 0), Position = UDim2.fromOffset(8, 0), BackgroundTransparency = 1,
-				Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left,
-				TextTruncate = Enum.TextTruncate.AtEnd, Text = name .. (isLoaded and "   (loaded)" or ""),
-			}, r)
-			local loadB = new("TextButton", {
-				Size = UDim2.fromOffset(60, 22), Position = UDim2.new(1, -130, 0.5, -11), BackgroundColor3 = C.accent,
-				Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = Color3.new(1, 1, 1), Text = "Load",
-			}, r)
-			round(loadB, 5)
-			local delB = new("TextButton", {
-				Size = UDim2.fromOffset(60, 22), Position = UDim2.new(1, -66, 0.5, -11), BackgroundColor3 = C.dark,
-				Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.red, Text = "Delete",
-			}, r)
-			round(delB, 5)
-
-			track(loadB.MouseButton1Click:Connect(function()
-				if Macro:Load(name) then nameBox.Text = Macro.FileName end
-				refreshLibrary()
-				hud()
-			end))
-			local armed = false
-			track(delB.MouseButton1Click:Connect(function()
-				if not armed then
-					armed = true
-					delB.Text = "Sure?"
-					task.delay(2.5, function()
-						if armed and delB.Parent then
-							armed = false
-							delB.Text = "Delete"
-						end
-					end)
-					return
-				end
-				if type(delfile) ~= "function" then
-					setStatus("Executor missing delfile()")
-					return
-				end
-				local ok, err = pcall(delfile, FOLDER .. "/" .. name)
-				setStatus(ok and ("Deleted " .. name) or ("Delete failed: " .. tostring(err)))
-				refreshLibrary()
-			end))
-		end
-	end
-
-	-- TAB: Webhook ---------------------------------------------------------------------
-	local wp = pages.Webhook
-	heading(wp, "Discord webhook")
-	box(wp, "Discord webhook URL", Macro.Webhook, function(v)
-		Macro.Webhook = tostring(v):match("^%s*(.-)%s*$")
-		saveSettings()
+	button("Save JSON to Workspace", C.accent, function()
+		Macro:Save(fileBox.Text)
+		if dropdown.Visible then rebuildDropdown() end
 	end)
-	local webBox = wp:FindFirstChildWhichIsA("TextBox")
-	toggle(wp, "Send at the end of every game", "WebhookOn")
-	button(wp, "Send Test Webhook", C.blue, function()
-		if webBox then Macro.Webhook = tostring(webBox.Text):match("^%s*(.-)%s*$") end
+	button("Load JSON from Workspace", C.dark, function()
+		if Macro:Load(fileBox.Text) then
+			selectBtn.Text = "Select Macro: " .. Macro.FileName .. " v"
+		end
+	end)
+
+	local webhookBox = new("TextBox", {
+		Size = UDim2.new(1, -4, 0, 28), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium, TextSize = 11,
+		TextColor3 = C.text, PlaceholderText = "Discord webhook URL", Text = Macro.Webhook,
+		ClearTextOnFocus = false, LayoutOrder = nextOrder(),
+	}, list)
+	round(webhookBox)
+	track(webhookBox.FocusLost:Connect(function()
+		Macro.Webhook = tostring(webhookBox.Text):match("^%s*(.-)%s*$")
+		saveSettings()
+	end))
+	toggle("Webhook (every game)", "WebhookOn")
+	button("Send Test Webhook", C.blue, function()
+		Macro.Webhook = tostring(webhookBox.Text):match("^%s*(.-)%s*$")
 		saveSettings()
 		task.spawn(function()
 			setStatus("Sending test webhook...")
@@ -1408,36 +1103,21 @@ task.spawn(function()
 			setStatus(ok and "Test webhook sent" or ("Webhook failed: " .. msg))
 		end)
 	end)
-	heading(wp, "Session")
-	local webSess = label(wp, sessionText(), C.text)
-	button(wp, "Reset session stats", C.dark, function()
-		Stats.runs, Stats.wins, Stats.losses, Stats.winTime, Stats.winTimed = 0, 0, 0, 0, 0
-		Stats.totals = {}
-		Stats.start = os.clock()
-		setStatus("Session stats reset")
-		hud()
-	end)
-	label(wp, "Each game posts: result, time, run #, wave, rewards, session win rate and running reward totals.", C.dim, 42)
+	local sessLbl = label(sessionText(), C.dim)
 
-	-- TAB: Misc (anti-AFK, performance) ------------------------------------------------
-	local xp = pages.Misc
-	heading(xp, "Anti-AFK")
-	toggle(xp, "Anti-AFK (prevents the 20 min idle kick)", "AntiAFK", function(on) Extras.SetAntiAFK(on) end)
-	heading(xp, "Performance")
-	toggle(xp, "Performance boost (strip effects, shadows, textures)", "Boost", function(on) Extras.SetBoost(on) end)
-	toggle(xp, "Disable 3D rendering (black screen, best for AFK)", "NoRender", function(on) Extras.SetNoRender(on) end)
-	box(xp, "FPS cap (0 = off)", tostring(Macro.FpsCap or 0), function(v)
-		Extras.SetFps(tonumber(v) or 0)
-		saveSettings()
-	end)
-	label(xp, "Boost only changes visuals (quality, particles, materials, shadows). Turning it off restores what it changed. RightShift hides this window.", C.dim, 54)
+	local statusLbl = new("TextLabel", {
+		Size = UDim2.new(1, -16, 0, 28), Position = UDim2.new(0, 8, 1, -34), BackgroundColor3 = C.field,
+		Font = Enum.Font.GothamMedium, TextSize = 10, TextColor3 = C.ok, TextWrapped = true,
+		Text = "Status: " .. Macro.Status,
+	}, panel)
+	round(statusLbl)
 
-	-- wiring -------------------------------------------------------------------------------
+	-- UI is driven by callbacks, not a poll loop
 	Macro.OnStatus = function(msg) statusLbl.Text = "Status: " .. msg end
 	Macro.OnState = function()
 		recBtn.Text = Macro.Recording and "Recording: ON (tap to stop)" or "Record Macro: OFF"
 		recBtn.BackgroundColor3 = Macro.Recording and C.red or C.accent
-		playBtn.Text = Macro.Playing and "Stop Playback" or "Playback (From Step 1)"
+		playBtn.Text = Macro.Playing and "Stop Playback" or "Playback Macro (From Step 1)"
 	end
 	Macro.OnHud = function()
 		local w, mw = Macro.Wave, Macro.MaxWave
@@ -1446,19 +1126,9 @@ task.spawn(function()
 		local s = Macro.Steps[1]
 		nextLbl.Text = s and string.format("Step 1 (%s) Need: %s Yen", tostring(s.kind):upper(), fmt(s.need))
 			or "Next Step Need: -- Yen"
-		local st = sessionText()
-		macroSess.Text = st
-		webSess.Text = st
-		loadedLbl.Text = string.format("%s  |  %d steps", Macro.FileName, #Macro.Steps)
+		sessLbl.Text = sessionText()
 	end
-
-	local minimized = false
-	track(minBtn.MouseButton1Click:Connect(function()
-		minimized = not minimized
-		body.Visible = not minimized
-		panel.Size = minimized and UDim2.fromOffset(W, 34) or UDim2.fromOffset(W, H)
-		minBtn.Text = minimized and "+" or "-"
-	end))
+	Macro.OnHud()
 
 	local function shutdown()
 		State.Alive = false
@@ -1467,16 +1137,12 @@ task.spawn(function()
 		Macro.Loop = false
 		Macro:Stop()
 		Macro.OnStatus, Macro.OnState, Macro.OnHud = nil, nil, nil
-		pcall(Extras.Shutdown)
 		for _, c in ipairs(Conns) do pcall(function() c:Disconnect() end) end
 		if gui.Parent then gui:Destroy() end
 	end
 	genv.VortexMacroShutdown = shutdown
 	track(exitBtn.MouseButton1Click:Connect(shutdown))
 
-	selectTab("Macro")
-	Macro.OnState()
-	Macro.OnHud()
 	if not HAS_HOOK then
 		setStatus("Executor lacks hookmetamethod/getnamecallmethod/checkcaller: recording disabled")
 	end
