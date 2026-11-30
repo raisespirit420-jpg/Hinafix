@@ -1,23 +1,18 @@
 --!nonstrict
--- Vortex Macro v2 | __namecall-hook recorder + event-driven state
--- Records the real PlaceUnit / UpgradeUnit calls the game makes, replays them later.
-
+-- Vortex Macro v3.4 | multi-unit upgrades + auto map rescan + placement indicator
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
 
 local LP = Players.LocalPlayer or Players.PlayerAdded:Wait()
-local FOLDER, DEFAULT_FILE, VERSION = "VortexMacros", "macro_1.json", 2
+local FOLDER, DEFAULT_FILE, VERSION = "VortexMacros", "macro_1.json", 3
 
--- ============================================================================
--- 0. LIFECYCLE (re-executing cleanly replaces the old instance)
--- ============================================================================
 local genv = (getgenv and getgenv()) or _G
 if genv.VortexMacroShutdown then pcall(genv.VortexMacroShutdown) end
 
 local State = { Alive = true }
-local Conns: { RBXScriptConnection } = {}
+local Conns = {}
 local function track(c) table.insert(Conns, c) return c end
 
 local HAS_HOOK = type(hookmetamethod) == "function"
@@ -32,7 +27,7 @@ local WATCH = { PlaceUnit = "place", UpgradeUnit = "upgrade", ChangeSpeedRemoteF
 local WATCH_LOWER = { placeunit = "place", upgradeunit = "upgrade", changespeedremotefunction = "speed" }
 local Remotes = {}
 
-local function getRemote(kind: string): Instance?
+local function getRemote(kind)
 	local r = Remotes[kind]
 	if r and r.Parent then return r end
 	for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
@@ -44,7 +39,7 @@ local function getRemote(kind: string): Instance?
 	return nil
 end
 
-local function callRemote(remote: Instance?, ...)
+local function callRemote(remote, ...)
 	if not remote then return false, nil, "Remote missing" end
 	local args = table.pack(...)
 	local res = table.pack(pcall(function()
@@ -57,8 +52,22 @@ local function callRemote(remote: Instance?, ...)
 end
 
 -- ============================================================================
--- 2. MACRO STATE (Yen / Wave are cached and updated by events, never polled)
+-- 2. MACRO STATE
 -- ============================================================================
+local function defaultSlots()
+	local t = {}
+	for i = 1, 7 do
+		t[i] = { on = false, limit = 2, pcts = "", p1 = 5, p2 = 0, uid = "" }
+	end
+	return t
+end
+
+local function defaultPlans()
+	local t = {}
+	for i = 1, 7 do t[i] = {} end
+	return t
+end
+
 local Macro = {
 	Recording = false, Playing = false,
 	Auto2x = false, Loop = false, AutoSaveFinal = true,
@@ -67,12 +76,21 @@ local Macro = {
 	Yen = nil, Wave = nil, MaxWave = nil,
 	Steps = {}, Capped = {},
 	Webhook = "", WebhookOn = false,
+	AntiAFK = true, Boost = false, NoRender = false, FpsCap = 0,
+	GameOver = false, SlotSeen = {},
+	AutoPlay = false, AutoUpgrade = true, AutoPlaceFirst = true, AutoPath = "Path1", AutoStartWave = 0, AutoSide = 7,
+	AutoSlots = defaultSlots(),
+	AutoPlans = defaultPlans(),
+	AutoUsePlan = false,
+	AutoPlanLoop = true,
+	AutoMultiUpgrade = true,   -- upgrade ALL copies of a slot's unit
+	OnRoundReset = nil, OnWaveChange = nil, OnAutoChanged = nil,
 	NewRound = true, RoundStart = nil, PeakWave = 0, RoundMax = nil,
 	Status = "Ready",
 	OnStatus = nil, OnHud = nil, OnState = nil,
 }
 
-local function setStatus(msg: string)
+local function setStatus(msg)
 	Macro.Status = tostring(msg)
 	if Macro.OnStatus then pcall(Macro.OnStatus, Macro.Status) end
 end
@@ -81,7 +99,7 @@ local function stateChanged() if Macro.OnState then pcall(Macro.OnState) end end
 local function fmt(n) return n and tostring(math.floor(n)) or "--" end
 
 local MULT = { K = 1e3, M = 1e6, B = 1e9, T = 1e12 }
-local function parseAmount(raw): number?
+local function parseAmount(raw)
 	if type(raw) == "number" then return raw == raw and raw or nil end
 	if type(raw) ~= "string" then return nil end
 	local neg = raw:find("-", 1, true) or raw:find("(", 1, true)
@@ -94,10 +112,7 @@ end
 
 local function setYen(v)
 	local n = parseAmount(v)
-	if n ~= nil then
-		Macro.Yen = n
-		hud()
-	end
+	if n ~= nil then Macro.Yen = n hud() end
 end
 
 local YEN_NAMES = { coins = true, coin = true, yen = true, cash = true }
@@ -121,7 +136,6 @@ local function bindYen()
 			return true
 		end
 	end
-	-- fallback: a HUD label with a yen amount
 	local pg = LP:WaitForChild("PlayerGui")
 	for _, d in ipairs(pg:GetDescendants()) do
 		if d:IsA("TextLabel") and (d.Text:find("¥", 1, true) or d.Text:lower():find("yen", 1, true))
@@ -135,8 +149,55 @@ local function bindYen()
 	return false
 end
 
--- Wave logic -----------------------------------------------------------------
+-- ============================================================================
+-- 2b. HUD READERS
+-- ============================================================================
+local function getHudUnitsCtr()
+	local pg = LP:FindFirstChild("PlayerGui")
+	local react = pg and pg:FindFirstChild("ReactUI")
+	local main = react and react:FindFirstChild("HUD_Main")
+	local yc = main and main:FindFirstChild("YContainer")
+	local play = yc and yc:FindFirstChild("HUDBarPlayLevel")
+	return play and play:FindFirstChild("UnitFramesCtr")
+end
+
+local function readUnitCost(slotIdx)
+	local ctr = getHudUnitsCtr()
+	if not ctr then return nil end
+	local frame = ctr:FindFirstChild(tostring(slotIdx))
+	if not frame then return nil end
+	local btnF = frame:FindFirstChild("ButtonFrame")
+	local unitBtn = btnF and btnF:FindFirstChild("UnitButton")
+	local innerF = unitBtn and unitBtn:FindFirstChild("ButtonFrame")
+	local rar = innerF and innerF:FindFirstChild("RarityBorderFrame")
+	local info = rar and rar:FindFirstChild("InfoCtr")
+	local costFrame = info and info:FindFirstChild("UnitCostFrame")
+	if not costFrame then return nil end
+	for _, ch in ipairs(costFrame:GetDescendants()) do
+		if ch:IsA("ValueBase") then
+			local n = parseAmount(ch.Value)
+			if n then return n end
+		end
+	end
+	for _, ch in ipairs(costFrame:GetDescendants()) do
+		if ch:IsA("TextLabel") then
+			local n = parseAmount(ch.Text)
+			if n then return n end
+		end
+	end
+	for k, v in pairs(costFrame:GetAttributes()) do
+		local n = parseAmount(v)
+		if n then return n end
+	end
+	return nil
+end
+
+-- ============================================================================
+-- 2c. WAVE ENGINE — detects round reset AND map change
+-- ============================================================================
 local armedW0, prevW = false, nil
+local lastMapAtWave0 = nil
+local mapRescanCallbacks = {}
 
 local function applySpeedOnce()
 	if Macro.Ran2x then return end
@@ -145,22 +206,63 @@ local function applySpeedOnce()
 	setStatus("2x speed applied")
 end
 
+-- current map signature from path shape; nil if not in a match
+local function getMapSignature()
+	local map = workspace:FindFirstChild("Map")
+	local eps = map and map:FindFirstChild("EnemyPaths")
+	if not eps then return nil end
+	local parts = {}
+	for _, c in ipairs(eps:GetChildren()) do
+		local pf = c:FindFirstChild("Points")
+		if pf then
+			local pos = nil
+			for _, p in ipairs(pf:GetChildren()) do
+				if p:IsA("BasePart") then pos = p.Position break end
+				if p:IsA("Vector3Value") then pos = p.Value break end
+				if p:IsA("Attachment") then pos = p.WorldPosition break end
+			end
+			if pos then
+				table.insert(parts, string.format("%s:%d:%.0f:%.0f:%.0f",
+					c.Name, #pf:GetChildren(), pos.X, pos.Y, pos.Z))
+			end
+		end
+	end
+	table.sort(parts)
+	return #parts > 0 and table.concat(parts, "|") or nil
+end
+
 local function onWave()
 	local w, maxW = Macro.Wave, Macro.MaxWave
 	hud()
 	if w == nil then return end
 
+	-- Round reset detection
 	if w == 0 or (prevW ~= nil and prevW > w) then
 		Macro.Ran2x = false
 		Macro.AutoSaved = false
 		Macro.NewRound = true
+		Macro.GameOver = false
+		if Macro.OnRoundReset then pcall(Macro.OnRoundReset) end
 	end
+
+	-- Wave 0: auto-scan map and fire rescan callbacks
+	if w == 0 then
+		local sig = getMapSignature()
+		if sig and sig ~= lastMapAtWave0 then
+			lastMapAtWave0 = sig
+			for _, cb in ipairs(mapRescanCallbacks) do
+				pcall(cb, sig)
+			end
+		end
+	end
+
 	if maxW then Macro.RoundMax = maxW end
 	if w >= 1 then
 		if Macro.NewRound then
 			Macro.NewRound = false
 			Macro.RoundStart = os.clock()
 			Macro.PeakWave = 0
+			Macro.GameOver = false
 		end
 		if w > Macro.PeakWave then Macro.PeakWave = w end
 	end
@@ -174,6 +276,7 @@ local function onWave()
 			setStatus(string.format("Final wave %d/%d -> auto-saved (%d steps)", w, maxW, #Macro.Steps))
 		end)
 	end
+	if prevW ~= w and Macro.OnWaveChange then pcall(Macro.OnWaveChange, w) end
 	prevW = w
 
 	if w == 0 then
@@ -191,8 +294,8 @@ local function onWave()
 	end
 end
 
-local waveLabel: TextLabel? = nil
-local function hookWave(lbl: TextLabel)
+local waveLabel = nil
+local function hookWave(lbl)
 	if waveLabel == lbl then return end
 	waveLabel = lbl
 	local function upd()
@@ -218,9 +321,9 @@ local function bindWave()
 end
 
 -- ============================================================================
--- 3. UNIT ENCODING (instances can't be saved, so units are stored by position)
+-- 3. UNIT ENCODING
 -- ============================================================================
-local function getUnitsFolder(): Instance?
+local function getUnitsFolder()
 	for _, n in ipairs({ "Units", "Towers", "PlacedUnits", "Entities" }) do
 		local f = workspace:FindFirstChild(n)
 		if f then return f end
@@ -228,7 +331,7 @@ local function getUnitsFolder(): Instance?
 	return nil
 end
 
-local function unitCFrame(root: Instance): CFrame?
+local function unitCFrame(root)
 	local ref = root:FindFirstChild("U0Model") or root
 	if ref:IsA("Model") then return ref:GetPivot() end
 	if ref:IsA("BasePart") then return ref.CFrame end
@@ -269,11 +372,10 @@ local function encodeArg(v)
 	return { _t = "nil" }
 end
 
-local function resolveUnit(a): Instance?
+local function resolveUnit(a)
 	local folder = getUnitsFolder()
 	if not folder then return nil end
-	local root: Instance? = nil
-
+	local root = nil
 	if a.cf then
 		local pos = Vector3.new(a.cf[1], a.cf[2], a.cf[3])
 		local best = 8
@@ -298,8 +400,7 @@ local function resolveUnit(a): Instance?
 	end
 	if not root then root = folder:FindFirstChild(a.name) end
 	if not root then return nil end
-
-	local cur: Instance? = root
+	local cur = root
 	for _, n in ipairs(a.sub or {}) do
 		cur = cur and cur:FindFirstChild(n)
 	end
@@ -333,27 +434,27 @@ local function decodeArg(a)
 end
 
 -- ============================================================================
--- 3b. SETTINGS, SESSION STATS & DISCORD WEBHOOK
+-- 3b. SETTINGS, STATS, WEBHOOK
 -- ============================================================================
 local SETTINGS_FILE = "VortexMacro_settings.json"
 local httpRequest = (syn and syn.request) or (http and http.request) or http_request or request or (fluxus and fluxus.request)
-local Stats = { runs = 0, wins = 0, losses = 0, winTime = 0, winTimed = 0, start = os.clock(), totals = {} }
+local Stats = { runs = 0, wins = 0, losses = 0, winTime = 0, winTimed = 0, start = os.clock(), totals = {}, kinds = {} }
 local lastRewardAt = -math.huge
 
-local function fmtTime(sec: number): string
+local function fmtTime(sec)
 	sec = math.max(0, math.floor(sec + 0.5))
 	local h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
 	if h > 0 then return string.format("%d:%02d:%02d", h, m, s) end
 	return string.format("%02d:%02d", m, s)
 end
 
-local function winRateText(): string
+local function winRateText()
 	local decided = Stats.wins + Stats.losses
 	if decided == 0 then return "--" end
 	return string.format("%d%%", math.floor(Stats.wins / decided * 100 + 0.5))
 end
 
-local function sessionText(): string
+local function sessionText()
 	if Stats.runs == 0 then return "Session: no runs yet" end
 	local avg = Stats.winTimed > 0 and (" | Avg win " .. fmtTime(Stats.winTime / Stats.winTimed)) or ""
 	return string.format("Session: %d runs | W %d L %d%s", Stats.runs, Stats.wins, Stats.losses, avg)
@@ -364,12 +465,20 @@ local function saveSettings()
 	local ok, enc = pcall(HttpService.JSONEncode, HttpService, {
 		lastFile = Macro.FileName, webhook = Macro.Webhook, webhookOn = Macro.WebhookOn,
 		loop = Macro.Loop, auto2x = Macro.Auto2x, autoSaveFinal = Macro.AutoSaveFinal,
+		antiAfk = Macro.AntiAFK, boost = Macro.Boost, fpsCap = Macro.FpsCap,
+		auto = {
+			on = Macro.AutoPlay, upgrade = Macro.AutoUpgrade, placeFirst = Macro.AutoPlaceFirst,
+			path = Macro.AutoPath, startAt = Macro.AutoStartWave, side = Macro.AutoSide, slots = Macro.AutoSlots,
+			plans = Macro.AutoPlans, usePlan = Macro.AutoUsePlan, planLoop = Macro.AutoPlanLoop,
+			multiUpgrade = Macro.AutoMultiUpgrade,
+		},
 	})
 	if ok then pcall(writefile, SETTINGS_FILE, enc) end
+	if Macro.OnAutoChanged then pcall(Macro.OnAutoChanged) end
 end
 
-local function isShown(g: Instance): boolean
-	local cur: Instance? = g
+local function isShown(g)
+	local cur = g
 	while cur and cur ~= game do
 		if cur:IsA("GuiObject") and not cur.Visible then return false end
 		if cur:IsA("ScreenGui") and not cur.Enabled then return false end
@@ -381,8 +490,7 @@ end
 local WIN_WORDS = { "victory", "you won", "mission complete" }
 local LOSS_WORDS = { "defeat", "game over", "you lost", "mission failed" }
 
--- reads the on-screen result banner ("win" / "loss" / nil if it can't tell)
-local function detectResult(): string?
+local function detectResult()
 	local pg = LP:FindFirstChild("PlayerGui")
 	if not pg then return nil end
 	local win, loss = false, false
@@ -390,12 +498,8 @@ local function detectResult(): string?
 		if d:IsA("TextLabel") and d.Text ~= "" and #d.Text < 60
 			and not d:FindFirstAncestor("VortexRecorderGui") and isShown(d) then
 			local txt = d.Text:lower()
-			for _, k in ipairs(WIN_WORDS) do
-				if txt:find(k, 1, true) then win = true end
-			end
-			for _, k in ipairs(LOSS_WORDS) do
-				if txt:find(k, 1, true) then loss = true end
-			end
+			for _, k in ipairs(WIN_WORDS) do if txt:find(k, 1, true) then win = true end end
+			for _, k in ipairs(LOSS_WORDS) do if txt:find(k, 1, true) then loss = true end end
 		end
 	end
 	if win and not loss then return "win" end
@@ -403,13 +507,13 @@ local function detectResult(): string?
 	return nil
 end
 
-local function validWebhook(u): boolean
+local function validWebhook(u)
 	if type(u) ~= "string" then return false end
 	local host = u:match("^https://([%w%.]+)/api/webhooks/%d+/")
 	return host == "discord.com" or host == "discordapp.com" or host == "ptb.discord.com" or host == "canary.discord.com"
 end
 
-local function postWebhook(payload): (boolean, string)
+local function postWebhook(payload)
 	if not httpRequest then return false, "executor has no request()" end
 	if not validWebhook(Macro.Webhook) then return false, "invalid webhook URL" end
 	local okEnc, json = pcall(HttpService.JSONEncode, HttpService, payload)
@@ -436,82 +540,108 @@ local function postWebhook(payload): (boolean, string)
 	return false, "HTTP 429"
 end
 
-local function cut(s: string): string
+local function cut(s)
 	if s == "" then s = "None" end
 	return #s > 1000 and (s:sub(1, 997) .. "...") or s
 end
 
+local function rewardName(key, e)
+	local rt = e.rewardType
+	if rt == "exp" then return "EXP" end
+	if rt == "currency" then return tostring(e.currencyType or e.StringName or "Currency") end
+	return tostring(e.StringName or "Item")
+end
+
+local function rewardEmoji(kind, label)
+	if kind == "exp" then return "✨" end
+	if kind == "currency" then return label == "Gems" and "💎" or "🪙" end
+	return "🎁"
+end
+
+local function commas(n)
+	local s = tostring(math.floor(n + 0.5))
+	local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+	return out
+end
+
+local function headshotUrl()
+	return string.format("https://www.roblox.com/headshot-thumbnail/image?userId=%d&width=150&height=150&format=png", LP.UserId)
+end
+
 local function buildRunPayload(outcome, guessed, elapsed, entries, peak, maxW)
 	local title, color
-	if outcome == "win" then
-		title, color = "✅ Victory", 0x2ECC71
-	elseif outcome == "loss" then
-		title, color = "❌ Defeat", 0xE74C3C
-	else
-		title, color = "🏁 Game finished", 0x95A5A6
-	end
-	if guessed then title ..= " (guess)" end
+	if outcome == "win" then title, color = "✅  VICTORY", 0x2ECC71
+	elseif outcome == "loss" then title, color = "❌  DEFEAT", 0xE74C3C
+	else title, color = "🏁  GAME FINISHED", 0x95A5A6 end
+	if guessed then title ..= "  (guess)" end
 
 	local rewardLines = {}
 	for _, e in ipairs(entries) do
-		table.insert(rewardLines, string.format("%s x%s", e[1], fmt(e[2])))
+		table.insert(rewardLines, string.format("%s  **%s**  ×  `%s`", rewardEmoji(e[3], e[1]), e[1], commas(e[2])))
 	end
 	local totals = {}
 	for label, amt in pairs(Stats.totals) do table.insert(totals, { label, amt }) end
 	table.sort(totals, function(a, b) return a[1] < b[1] end)
 	local totalLines = {}
 	for _, e in ipairs(totals) do
-		table.insert(totalLines, string.format("%s x%s", e[1], fmt(e[2])))
+		table.insert(totalLines, string.format("%s  **%s**  ×  `%s`", rewardEmoji(Stats.kinds[e[1]] or "item", e[1]), e[1], commas(e[2])))
 	end
 
 	local waveText = (peak and peak > 0) and (maxW and (peak .. "/" .. maxW) or tostring(peak)) or "--"
 	local avg = Stats.winTimed > 0 and fmtTime(Stats.winTime / Stats.winTimed) or "--"
+	local face = headshotUrl()
 
 	return {
 		username = "Vortex Macro",
 		embeds = { {
+			author = { name = LP.DisplayName .. "  •  @" .. LP.Name, icon_url = face },
 			title = title,
+			description = string.format("⏱ **%s**      🌊 Wave **%s**      🔁 Run **#%d**",
+				elapsed and fmtTime(elapsed) or "--", waveText, Stats.runs),
 			color = color,
-			timestamp = DateTime.now():ToIsoDate(),
+			thumbnail = { url = face },
 			fields = {
-				{ name = "⏱ Time", value = elapsed and fmtTime(elapsed) or "--", inline = true },
-				{ name = "🔁 Run", value = "#" .. Stats.runs, inline = true },
-				{ name = "🌊 Wave", value = waveText, inline = true },
-				{ name = "📊 Session", value = string.format("W %d / L %d | Win rate %s | Avg win %s",
-					Stats.wins, Stats.losses, winRateText(), avg), inline = false },
-				{ name = "🎁 Rewards", value = cut(table.concat(rewardLines, "\n")), inline = false },
-				{ name = "💰 Session totals", value = cut(table.concat(totalLines, "\n")), inline = false },
+				{ name = "🎁  Rewards", value = cut(table.concat(rewardLines, "\n")), inline = false },
+				{ name = "📊  Record", value = string.format("`%d W  /  %d L`", Stats.wins, Stats.losses), inline = true },
+				{ name = "🏆  Win rate", value = "`" .. winRateText() .. "`", inline = true },
+				{ name = "⌛  Avg win", value = "`" .. avg .. "`", inline = true },
+				{ name = "💰  Session totals", value = cut(table.concat(totalLines, "\n")), inline = false },
 			},
-			footer = { text = LP.Name .. " • session " .. fmtTime(os.clock() - Stats.start) },
+			footer = { text = "Vortex Macro  •  session " .. fmtTime(os.clock() - Stats.start) },
+			timestamp = DateTime.now():ToIsoDate(),
 		} },
 	}
 end
 
-local function sendTestWebhook(): (boolean, string)
+local function sendTestWebhook()
+	local face = headshotUrl()
 	return postWebhook({
 		username = "Vortex Macro",
 		embeds = { {
-			title = "🔔 Webhook connected",
+			author = { name = LP.DisplayName .. "  •  @" .. LP.Name, icon_url = face },
+			title = "🔔  WEBHOOK CONNECTED",
 			description = "Vortex Macro will post here at the end of every game.",
 			color = 0x5865F2,
-			fields = { { name = "Session", value = sessionText(), inline = false } },
-			footer = { text = LP.Name },
+			thumbnail = { url = face },
+			fields = { { name = "📊  Session", value = sessionText(), inline = false } },
+			footer = { text = "Vortex Macro" },
+			timestamp = DateTime.now():ToIsoDate(),
 		} },
 	})
 end
 
--- called (from the hook) with the table the game gets back from GetRewardsCollectedData
 local function onRewards(rewards)
 	if not State.Alive then return end
 	local now = os.clock()
-	if now - lastRewardAt < 10 then return end -- the game may ask more than once
+	if now - lastRewardAt < 10 then return end
 	lastRewardAt = now
+	Macro.GameOver = true
 
 	local elapsed = Macro.RoundStart and (now - Macro.RoundStart) or nil
 	local peak, maxW = Macro.PeakWave, Macro.RoundMax
 	Macro.RoundStart = nil
 
-	task.wait(0.6) -- let the result banner appear before reading it
+	task.wait(0.6)
 	local outcome = detectResult()
 	local guessed = false
 	if not outcome and peak and peak > 0 and maxW and maxW > 0 then
@@ -522,10 +652,7 @@ local function onRewards(rewards)
 	Stats.runs += 1
 	if outcome == "win" then
 		Stats.wins += 1
-		if elapsed then
-			Stats.winTime += elapsed
-			Stats.winTimed += 1
-		end
+		if elapsed then Stats.winTime += elapsed Stats.winTimed += 1 end
 	elseif outcome == "loss" then
 		Stats.losses += 1
 	end
@@ -534,9 +661,10 @@ local function onRewards(rewards)
 	if type(rewards) == "table" then
 		for key, e in pairs(rewards) do
 			if type(e) == "table" then
-				local label = tostring(e.currencyType or ((e.rewardType == "item") and e.StringName) or key)
+				local label = rewardName(key, e)
 				local amt = tonumber(e.amount) or 0
-				table.insert(entries, { label, amt })
+				table.insert(entries, { label, amt, tostring(e.rewardType or "item") })
+				Stats.kinds[label] = tostring(e.rewardType or "item")
 				Stats.totals[label] = (Stats.totals[label] or 0) + amt
 			end
 		end
@@ -554,20 +682,15 @@ local function onRewards(rewards)
 end
 
 -- ============================================================================
--- 4. RECORDING VIA __namecall HOOK
+-- 4. RECORD HOOK
 -- ============================================================================
-local function record(kind: string, args, before: number?, t: number, res)
+local function record(kind, args, before, t, res)
 	if not (State.Alive and Macro.Recording) then return end
-
-	-- confirm the call succeeded by watching for the Yen drop (same rule as v1)
 	if before ~= nil then
 		local deadline = os.clock() + 0.5
-		while os.clock() < deadline and not (Macro.Yen and Macro.Yen < before) do
-			task.wait(0.03)
-		end
+		while os.clock() < deadline and not (Macro.Yen and Macro.Yen < before) do task.wait(0.03) end
 		if not (Macro.Yen and Macro.Yen < before) then return end
 	else
-		-- Yen unknown: fall back to the server's reply so errors/rejections aren't recorded
 		local r1, r2 = res and res[1], res and res[2]
 		if r1 == false then return end
 		if type(r1) == "string" and (r1:find("attempt to", 1, true) or r1:find(":%d+:")) then return end
@@ -581,25 +704,18 @@ local function record(kind: string, args, before: number?, t: number, res)
 	Macro.LastClock = t
 
 	table.insert(Macro.Steps, { kind = kind, args = enc, need = need, wave = Macro.Wave, wait = gap })
-	local first = args[1]
-	setStatus(string.format("Step #%d %s | Need %s Yen", #Macro.Steps, kind:upper(),
-		fmt(need)) .. (kind == "place" and type(args[2]) == "string" and (" | " .. args[2]) or ""))
+	setStatus(string.format("Step #%d %s | Need %s Yen", #Macro.Steps, kind:upper(), fmt(need)))
 	hud()
 end
 
 if HAS_HOOK then
 	local old
 	old = hookmetamethod(game, "__namecall", newc(function(self, ...)
-		if not State.Alive or checkcaller() then
-			return old(self, ...)
-		end
+		if not State.Alive or checkcaller() then return old(self, ...) end
 		local method = getnamecallmethod()
-		if method ~= "InvokeServer" and method ~= "FireServer" then
-			return old(self, ...)
-		end
+		if method ~= "InvokeServer" and method ~= "FireServer" then return old(self, ...) end
 		local name = self.Name
 
-		-- end-of-game rewards (webhook + session stats), independent of recording
 		if name == "GetRewardsCollectedData" and method == "InvokeServer" then
 			local res = table.pack(old(self, ...))
 			task.spawn(onRewards, res[1])
@@ -607,6 +723,12 @@ if HAS_HOOK then
 		end
 
 		local kind = WATCH[name]
+		if kind == "place" then
+			local s, m, u = ...
+			if s ~= nil and type(u) == "string" then
+				Macro.SlotSeen[tostring(s)] = { u, type(m) == "string" and m or u }
+			end
+		end
 		if (kind ~= "place" and kind ~= "upgrade") or not Macro.Recording or Macro.Playing then
 			return old(self, ...)
 		end
@@ -621,42 +743,24 @@ if HAS_HOOK then
 end
 
 -- ============================================================================
--- 5. SAVE / LOAD
+-- 5. SAVE/LOAD
 -- ============================================================================
-local function sanitize(raw): string
+local function sanitize(raw)
 	local s = tostring(raw or ""):gsub("^%s+", ""):gsub("%s+$", ""):gsub('[\\/:*?"<>|]', "_")
 	if s == "" then s = DEFAULT_FILE end
 	if not s:match("%.json$") then s ..= ".json" end
 	return s
 end
 
-local function listSavedMacros(): { string }
-	local out = {}
-	if type(listfiles) == "function" and (type(isfolder) ~= "function" or isfolder(FOLDER)) then
-		local ok, files = pcall(listfiles, FOLDER)
-		if ok and type(files) == "table" then
-			for _, f in ipairs(files) do
-				local name = tostring(f):match("([^/\\]+)$")
-				if name and name:match("%.json$") then table.insert(out, name) end
-			end
-		end
-	end
-	if #out == 0 then table.insert(out, sanitize(Macro.FileName)) end
-	table.sort(out)
-	return out
-end
-
--- converts a v1 step into the v2 shape so old macros still load
 local function fromLegacy(s)
 	local need = s.requiredYen
-		or (type(s.yenDelta) == "number" and s.yenDelta < 0 and -s.yenDelta or nil)
-		or s.yen
+		or (type(s.yenDelta) == "number" and s.yenDelta < 0 and -s.yenDelta or nil) or s.yen
 	if s.kind == "place" then
 		local p = s.pos or { 0, 0, 0 }
 		local slot = tostring(s.slot or "1")
 		return {
 			kind = "place", need = need, wave = s.wave, wait = s.delayAfter or 0.35,
-			args = { tonumber(slot) or slot, s.unitId or "", s.modelId or s.unitId or "",
+			args = { tonumber(slot) or slot, s.modelId or s.unitId or "", s.unitId or "",
 				{ _t = "v3", x = p[1], y = p[2], z = p[3] } },
 		}
 	end
@@ -667,22 +771,16 @@ local function fromLegacy(s)
 	}
 end
 
--- counts place steps whose position can't be rebuilt (would send nil to the server)
-local function badPlaceCount(steps): number
+local function badPlaceCount(steps)
 	local bad = 0
 	for _, s in ipairs(steps) do
-		if type(s) == "table" and s.kind == "place" and decodeArg((s.args or {})[4]) == nil then
-			bad += 1
-		end
+		if type(s) == "table" and s.kind == "place" and decodeArg((s.args or {})[4]) == nil then bad += 1 end
 	end
 	return bad
 end
 
-function Macro:Save(name: string?)
-	if type(writefile) ~= "function" then
-		setStatus("Executor missing writefile()")
-		return false
-	end
+function Macro:Save(name)
+	if type(writefile) ~= "function" then setStatus("Executor missing writefile()") return false end
 	if type(makefolder) == "function" and type(isfolder) == "function" and not isfolder(FOLDER) then
 		pcall(makefolder, FOLDER)
 	end
@@ -698,7 +796,7 @@ function Macro:Save(name: string?)
 	local okV, back = pcall(HttpService.JSONDecode, HttpService, encoded)
 	local bad = (okV and type(back) == "table" and type(back.steps) == "table") and badPlaceCount(back.steps) or -1
 	if bad > 0 then
-		setStatus(string.format("Saved %s, BUT %d place steps lost their position in the file", path, bad))
+		setStatus(string.format("Saved %s, BUT %d place steps lost their position", path, bad))
 	elseif bad < 0 then
 		setStatus(string.format("Saved %s (%d steps, could not verify)", path, #self.Steps))
 	else
@@ -708,7 +806,7 @@ function Macro:Save(name: string?)
 	return true
 end
 
-function Macro:Load(name: string?)
+function Macro:Load(name)
 	if type(readfile) ~= "function" then setStatus("Executor missing readfile()") return false end
 	local file = sanitize(name or self.FileName)
 	self.FileName = file
@@ -718,17 +816,13 @@ function Macro:Load(name: string?)
 	if not okRd then setStatus("readfile failed") return false end
 	local okDec, data = pcall(HttpService.JSONDecode, HttpService, raw)
 	if not okDec or type(data) ~= "table" then setStatus("JSONDecode failed") return false end
-
 	local steps = type(data.steps) == "table" and data.steps or data
 	local out = {}
-	for _, s in ipairs(steps) do
-		table.insert(out, s.args and s or fromLegacy(s))
-	end
+	for _, s in ipairs(steps) do table.insert(out, s.args and s or fromLegacy(s)) end
 	self.Steps = out
 	local bad = badPlaceCount(out)
 	if bad > 0 then
-		setStatus(string.format("Loaded %d steps from %s, but %d place steps have no position: re-record this macro",
-			#out, path, bad))
+		setStatus(string.format("Loaded %d steps from %s, but %d place steps have no position", #out, path, bad))
 	else
 		setStatus(string.format("Loaded %d steps from %s", #out, path))
 	end
@@ -738,13 +832,10 @@ function Macro:Load(name: string?)
 end
 
 -- ============================================================================
--- 6. RECORD / PLAY
+-- 6. RECORD/PLAY
 -- ============================================================================
 function Macro:StartRecording()
-	if not HAS_HOOK then
-		setStatus("hookmetamethod/getnamecallmethod/checkcaller not supported by this executor")
-		return
-	end
+	if not HAS_HOOK then setStatus("hookmetamethod/getnamecallmethod/checkcaller not supported") return end
 	table.clear(self.Steps)
 	self.LastClock = os.clock()
 	self.AutoSaved = false
@@ -766,7 +857,7 @@ function Macro:Stop()
 	stateChanged()
 end
 
-local function sleep(sec: number, token: number): boolean
+local function sleep(sec, token)
 	local t0 = os.clock()
 	while os.clock() - t0 < sec do
 		if Macro.Token ~= token then return false end
@@ -775,29 +866,26 @@ local function sleep(sec: number, token: number): boolean
 	return Macro.Token == token
 end
 
--- this session's unit IDs for a slot (they can differ from the ones recorded)
-local function getSlotIds(slotKey: string): (string?, string?)
-	local ok, u, m = pcall(function()
-		local mods = LP:FindFirstChild("UnitsSlotModifiers")
-		local slotObj = mods and mods:FindFirstChild(tostring(slotKey))
-		if not slotObj then return nil, nil end
-		local function readField(name: string): string?
-			local ch = slotObj:FindFirstChild(name, true)
-			if ch and ch:IsA("ValueBase") then
-				local v = tostring(ch.Value or "")
-				if v ~= "" then return v end
-			end
-			local attr = slotObj:GetAttribute(name)
-			if attr ~= nil and tostring(attr) ~= "" then return tostring(attr) end
-			return nil
+local function getSlotIds(slotKey)
+	local mods = LP:FindFirstChild("UnitsSlotModifiers")
+	if not mods then return nil, nil end
+	local slotObj = mods:FindFirstChild(tostring(slotKey))
+	if not slotObj then return nil, nil end
+	local function readVal(name)
+		local ch = slotObj:FindFirstChild(name)
+		if not ch then return nil end
+		if ch:IsA("ValueBase") then
+			local v = tostring(ch.Value or "")
+			if v ~= "" then return v end
 		end
-		return readField("UnitID"), readField("UnitModelID")
-	end)
-	if ok then return u, m end
-	return nil, nil
+		local a = ch:GetAttribute("Value")
+		if a ~= nil and tostring(a) ~= "" then return tostring(a) end
+		return nil
+	end
+	return readVal("UnitID"), readVal("UnitModelID")
 end
 
-function Macro:RunStep(i: number, step)
+function Macro:RunStep(i, step)
 	local label = string.format("Step %d/%d %s", i, #self.Steps, tostring(step.kind):upper())
 	local remote = getRemote(step.kind)
 	if not remote then return setStatus(label .. ": remote missing") end
@@ -806,26 +894,21 @@ function Macro:RunStep(i: number, step)
 	local n = #a
 	local dec = {}
 	for k = 1, n do dec[k] = decodeArg(a[k]) end
-	if step.kind == "upgrade" and dec[1] == nil then
-		return setStatus(label .. ": unit not found")
-	end
-	if step.kind == "place" and dec[4] == nil then
-		return setStatus(label .. ": position missing in macro, re-record it")
-	end
+	if step.kind == "upgrade" and dec[1] == nil then return setStatus(label .. ": unit not found") end
+	if step.kind == "place" and dec[4] == nil then return setStatus(label .. ": position missing") end
 
-	local uid = step.kind == "place" and type(a[2]) == "string" and a[2] or nil
-	if uid and uid ~= "" and self.Capped[uid] then
-		return setStatus(label .. ": skipped (unit capped)")
-	end
+	local uid = step.kind == "place" and type(a[3]) == "string" and a[3] or nil
+	if uid and uid ~= "" and self.Capped[uid] then return setStatus(label .. ": skipped (unit capped)") end
 
 	local _, r1, r2 = callRemote(remote, table.unpack(dec, 1, n))
 
-	-- server errored on the recorded IDs: retry once with this session's slot IDs
 	if step.kind == "place" and type(r1) == "string" and (r1:find("attempt to", 1, true) or r1:find(":%d+:")) then
 		local liveU, liveM = getSlotIds(tostring(a[1]))
-		if liveU and (liveU ~= dec[2] or (liveM and liveM ~= dec[3])) then
-			dec[2], dec[3] = liveU, liveM or dec[3]
-			uid = liveU
+		local wantModel = liveM or liveU
+		local wantId = liveU
+		if wantModel and (wantModel ~= dec[2] or (wantId and wantId ~= dec[3])) then
+			dec[2], dec[3] = wantModel, wantId or dec[3]
+			uid = wantId
 			_, r1, r2 = callRemote(remote, table.unpack(dec, 1, n))
 		end
 	end
@@ -852,7 +935,6 @@ function Macro:Play()
 		for i, step in ipairs(self.Steps) do
 			if self.Token ~= token then return end
 			if not sleep(math.clamp(tonumber(step.wait) or 0.35, 0.05, 10), token) then return end
-
 			local need = tonumber(step.need)
 			if need and need > 0 then
 				local t0 = os.clock()
@@ -872,7 +954,6 @@ function Macro:Play()
 	end)
 end
 
--- restore toggles / webhook / last-used macro (so re-joining a map needs no setup)
 local function loadSettings()
 	if type(readfile) ~= "function" or type(isfile) ~= "function" or not isfile(SETTINGS_FILE) then return end
 	local okRd, raw = pcall(readfile, SETTINGS_FILE)
@@ -884,6 +965,53 @@ local function loadSettings()
 	if type(d.loop) == "boolean" then Macro.Loop = d.loop end
 	if type(d.auto2x) == "boolean" then Macro.Auto2x = d.auto2x end
 	if type(d.autoSaveFinal) == "boolean" then Macro.AutoSaveFinal = d.autoSaveFinal end
+	if type(d.antiAfk) == "boolean" then Macro.AntiAFK = d.antiAfk end
+	if type(d.boost) == "boolean" then Macro.Boost = d.boost end
+	if type(d.fpsCap) == "number" then Macro.FpsCap = d.fpsCap end
+	local a = d.auto
+	if type(a) == "table" then
+		if type(a.on) == "boolean" then Macro.AutoPlay = a.on end
+		if type(a.upgrade) == "boolean" then Macro.AutoUpgrade = a.upgrade end
+		if type(a.placeFirst) == "boolean" then Macro.AutoPlaceFirst = a.placeFirst end
+		if type(a.path) == "string" then Macro.AutoPath = a.path end
+		if tonumber(a.startAt) then Macro.AutoStartWave = math.clamp(math.floor(a.startAt), 0, 999) end
+		if tonumber(a.side) then Macro.AutoSide = math.clamp(a.side, 0, 60) end
+		if type(a.usePlan) == "boolean" then Macro.AutoUsePlan = a.usePlan end
+		if type(a.planLoop) == "boolean" then Macro.AutoPlanLoop = a.planLoop end
+		if type(a.multiUpgrade) == "boolean" then Macro.AutoMultiUpgrade = a.multiUpgrade end
+		if type(a.slots) == "table" then
+			for i = 1, 7 do
+				local s, dst = a.slots[i], Macro.AutoSlots[i]
+				if type(s) == "table" then
+					if type(s.on) == "boolean" then dst.on = s.on end
+					if tonumber(s.limit) then dst.limit = math.clamp(math.floor(s.limit), 0, 50) end
+					if type(s.pcts) == "string" then dst.pcts = s.pcts end
+					if type(s.uid) == "string" then dst.uid = s.uid end
+					if tonumber(s.p1) then dst.p1 = math.clamp(math.floor(s.p1), 0, 20) end
+					if tonumber(s.p2) then dst.p2 = math.clamp(math.floor(s.p2), 0, 20) end
+				end
+			end
+		end
+		if type(a.plans) == "table" then
+			for i = 1, 7 do
+				local plan = a.plans[i]
+				if type(plan) == "table" then
+					Macro.AutoPlans[i] = {}
+					for _, p in ipairs(plan) do
+						if type(p) == "table" then
+							table.insert(Macro.AutoPlans[i], {
+								wave = math.clamp(tonumber(p.wave) or 0, 0, 999),
+								kind = (p.kind == "up" or p.kind == "place") and p.kind or "place",
+								path = (p.path == 1 or p.path == 2) and p.path or 1,
+								tier = math.clamp(tonumber(p.tier) or 1, 1, 20),
+								pct = math.clamp(tonumber(p.pct) or 0.5, 0, 1),
+							})
+						end
+					end
+				end
+			end
+		end
+	end
 	if type(d.lastFile) == "string" and d.lastFile ~= "" then
 		Macro.FileName = sanitize(d.lastFile)
 		if Macro:Load() then setStatus("Auto-loaded " .. Macro.FileName) end
@@ -892,22 +1020,1130 @@ end
 loadSettings()
 
 -- ============================================================================
+-- 6b. EXTRAS (anti-AFK, boost)
+-- ============================================================================
+local Extras = {}
+do
+	local RunService = game:GetService("RunService")
+	local Lighting = game:GetService("Lighting")
+	local okVU, VirtualUser = pcall(game.GetService, game, "VirtualUser")
+
+	local afkConn = nil
+	function Extras.SetAntiAFK(on)
+		Macro.AntiAFK = on and true or false
+		if afkConn then afkConn:Disconnect() afkConn = nil end
+		if not Macro.AntiAFK then return end
+		if type(getconnections) == "function" then
+			pcall(function()
+				for _, c in ipairs(getconnections(LP.Idled)) do pcall(function() c:Disable() end) end
+			end)
+		end
+		afkConn = track(LP.Idled:Connect(function()
+			if okVU and VirtualUser then
+				pcall(function()
+					VirtualUser:CaptureController()
+					VirtualUser:ClickButton2(Vector2.new())
+				end)
+			end
+			setStatus("Anti-AFK: idle kick prevented")
+		end))
+	end
+
+	local Orig = setmetatable({}, { __mode = "k" })
+	local origQuality = nil
+	local boostConns = {}
+	local boostToken = 0
+
+	local function setp(inst, prop, val)
+		local rec = Orig[inst]
+		if not rec then rec = {} Orig[inst] = rec end
+		if rec[prop] == nil then
+			local ok, cur = pcall(function() return inst[prop] end)
+			if not ok then return end
+			rec[prop] = cur
+		end
+		pcall(function() inst[prop] = val end)
+	end
+
+	local function strip(inst)
+		if inst:IsA("BasePart") then
+			if inst:IsA("Terrain") then
+				setp(inst, "WaterWaveSize", 0); setp(inst, "WaterWaveSpeed", 0); setp(inst, "WaterReflectance", 0)
+			else
+				setp(inst, "Material", Enum.Material.SmoothPlastic)
+				setp(inst, "Reflectance", 0)
+				setp(inst, "CastShadow", false)
+			end
+		elseif inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam") or inst:IsA("Smoke")
+			or inst:IsA("Fire") or inst:IsA("Sparkles") or inst:IsA("PostEffect") then
+			setp(inst, "Enabled", false)
+		elseif inst:IsA("Decal") or inst:IsA("Texture") then
+			setp(inst, "Transparency", 1)
+		elseif inst:IsA("Atmosphere") then
+			setp(inst, "Density", 0)
+		end
+	end
+
+	local function restoreAll()
+		for inst, props in pairs(Orig) do
+			for prop, val in pairs(props) do pcall(function() inst[prop] = val end) end
+		end
+		table.clear(Orig)
+		if origQuality ~= nil then
+			pcall(function() settings().Rendering.QualityLevel = origQuality end)
+			origQuality = nil
+		end
+	end
+
+	function Extras.SetBoost(on)
+		Macro.Boost = on and true or false
+		boostToken += 1
+		local token = boostToken
+		for _, c in ipairs(boostConns) do c:Disconnect() end
+		table.clear(boostConns)
+		if not Macro.Boost then restoreAll() setStatus("Performance boost OFF (restored)") return end
+		pcall(function()
+			local r = settings().Rendering
+			if origQuality == nil then origQuality = r.QualityLevel end
+			r.QualityLevel = Enum.QualityLevel.Level01
+		end)
+		setp(Lighting, "GlobalShadows", false)
+		setp(Lighting, "FogEnd", 9e9)
+		for _, d in ipairs(Lighting:GetDescendants()) do strip(d) end
+		table.insert(boostConns, track(workspace.DescendantAdded:Connect(strip)))
+		table.insert(boostConns, track(Lighting.DescendantAdded:Connect(strip)))
+		task.spawn(function()
+			local n = 0
+			for _, d in ipairs(workspace:GetDescendants()) do
+				if boostToken ~= token or not State.Alive then return end
+				strip(d)
+				n += 1
+				if n % 500 == 0 then task.wait() end
+			end
+			setStatus("Performance boost applied (" .. n .. " objects)")
+		end)
+	end
+
+	local blackGui = nil
+	local function setBlack(on)
+		if not on then
+			if blackGui then blackGui:Destroy() blackGui = nil end
+			return
+		end
+		if blackGui and blackGui.Parent then return end
+		local host = LP:FindFirstChildOfClass("PlayerGui")
+		if type(gethui) == "function" then
+			local ok, h = pcall(gethui)
+			if ok and h then host = h end
+		end
+		if not host then return end
+		blackGui = Instance.new("ScreenGui")
+		blackGui.Name = "VortexBlackout"
+		blackGui.ResetOnSpawn = false
+		blackGui.IgnoreGuiInset = true
+		blackGui.DisplayOrder = 900
+		local f = Instance.new("Frame")
+		f.Size = UDim2.fromScale(1, 1)
+		f.BackgroundColor3 = Color3.new(0, 0, 0)
+		f.BorderSizePixel = 0
+		f.Parent = blackGui
+		blackGui.Parent = host
+	end
+
+	function Extras.SetNoRender(on)
+		Macro.NoRender = on and true or false
+		pcall(function() RunService:Set3dRenderingEnabled(not Macro.NoRender) end)
+		pcall(setBlack, Macro.NoRender)
+		setStatus(Macro.NoRender and "3D rendering OFF" or "3D rendering ON")
+	end
+
+	function Extras.SetFps(n)
+		n = math.clamp(tonumber(n) or 0, 0, 1000)
+		Macro.FpsCap = n
+		if type(setfpscap) == "function" then pcall(setfpscap, n > 0 and n or 999) end
+	end
+
+	function Extras.Apply()
+		if Macro.AntiAFK then Extras.SetAntiAFK(true) end
+		if Macro.Boost then Extras.SetBoost(true) end
+		if (Macro.FpsCap or 0) > 0 then Extras.SetFps(Macro.FpsCap) end
+	end
+
+	function Extras.Shutdown()
+		pcall(Extras.SetNoRender, false)
+		pcall(Extras.SetBoost, false)
+		if afkConn then afkConn:Disconnect() afkConn = nil end
+		if (Macro.FpsCap or 0) > 0 and type(setfpscap) == "function" then pcall(setfpscap, 60) end
+	end
+end
+Extras.Apply()
+
+-- ============================================================================
+-- 6c. AUTOPLAY (multi-unit upgrades + placement indicator + auto rescan)
+-- ============================================================================
+local Auto = { State = "Off", OnInfo = nil, OnConfig = nil }
+do
+	local AUTO_DIR = FOLDER .. "/Autoplay"
+	local pathCache = {}
+	local tries, giveUp, capped = {}, {}, {}
+	local placed, unknown, baselined = {}, {}, {}
+	local slotCost = {}
+	local internalTier = setmetatable({}, { __mode = "k" })
+	local blocked = setmetatable({}, { __mode = "k" })
+	local mapKeyCache = setmetatable({}, { __mode = "k" })
+	local lastMapKey = nil
+	local NUDGES = { 0, 0.015, -0.015, 0.03, -0.03, 0.05, -0.05 }
+	local MAX_ATTEMPTS = 98
+	local planDone, planState = {}, {}
+
+	-- Placement indicator: last event for the UI to render
+	local placeIndicator = { slot = nil, unit = nil, model = nil, pct = nil, wave = nil, result = nil, at = 0, attempts = 0 }
+	function Auto.GetIndicator() return placeIndicator end
+
+	local function info(s)
+		if Auto.State ~= s then
+			Auto.State = s
+			if Auto.OnInfo then pcall(Auto.OnInfo, s) end
+		end
+	end
+
+	local function slotIds(slotIdx, cfg)
+		if cfg and cfg.uid and cfg.uid ~= "" then return cfg.uid, cfg.uid end
+		local uid, mid = getSlotIds(tostring(slotIdx))
+		if uid then return uid, (mid and mid ~= "" and mid) or uid end
+		local seen = Macro.SlotSeen[tostring(slotIdx)]
+		if seen then return seen[1], seen[2] end
+		for _, st in ipairs(Macro.Steps) do
+			if st.kind == "place" and st.args and tostring(st.args[1]) == tostring(slotIdx)
+				and type(st.args[3]) == "string" and st.args[3] ~= "" then
+				local m = st.args[2]
+				return st.args[3], (type(m) == "string" and m ~= "") and m or st.args[3]
+			end
+		end
+		return nil, nil
+	end
+
+	function Auto.SlotUid(i) return (slotIds(i, Macro.AutoSlots[i])) end
+
+	function Auto.SlotReport()
+		local parts = {}
+		for i = 1, 7 do
+			local uid, mid = slotIds(i, Macro.AutoSlots[i])
+			local cost = slotCost[i] or readUnitCost(i)
+			local s = string.format("%d = %s", i, uid or "?")
+			if mid and mid ~= uid then s ..= " (" .. mid .. ")" end
+			if cost then s ..= " " .. fmt(cost) .. "y" end
+			table.insert(parts, s)
+		end
+		return table.concat(parts, "   ")
+	end
+
+	local function posOf(inst)
+		if inst:IsA("BasePart") then return inst.Position end
+		if inst:IsA("Attachment") then return inst.WorldPosition end
+		if inst:IsA("Vector3Value") then return inst.Value end
+		if inst:IsA("CFrameValue") then return inst.Value.Position end
+		if inst:IsA("Model") then return inst:GetPivot().Position end
+		return nil
+	end
+
+	local function pathsFolder()
+		local map = workspace:FindFirstChild("Map")
+		return map and map:FindFirstChild("EnemyPaths")
+	end
+
+	function Auto.ListPaths()
+		local out = {}
+		local eps = pathsFolder()
+		if eps then
+			for _, c in ipairs(eps:GetChildren()) do
+				if c:FindFirstChild("Points") then table.insert(out, c.Name) end
+			end
+		end
+		table.sort(out)
+		return out
+	end
+
+	local function getPath(name)
+		local eps = pathsFolder()
+		local obj = eps and eps:FindFirstChild(name)
+		local pf = obj and obj:FindFirstChild("Points")
+		if not pf then return nil end
+		local kids = pf:GetChildren()
+		local cached = pathCache[name]
+		if cached and cached.obj == obj and cached.count == #kids then return cached.data end
+		local items = {}
+		for _, c in ipairs(kids) do
+			local n = tonumber(c.Name)
+			local p = n and posOf(c)
+			if n and p then table.insert(items, { n, p }) end
+		end
+		if #items < 2 then return nil end
+		table.sort(items, function(a, b) return a[1] < b[1] end)
+		local pts, cum, total = {}, { 0 }, 0
+		for i, it in ipairs(items) do
+			pts[i] = it[2]
+			if i > 1 then
+				total += (pts[i] - pts[i - 1]).Magnitude
+				cum[i] = total
+			end
+		end
+		local data = { pts = pts, cum = cum, total = total }
+		pathCache[name] = { obj = obj, count = #kids, data = data }
+		return data
+	end
+
+	local function pointAt(d, frac)
+		frac = math.clamp(frac, 0, 1)
+		local target = d.total * frac
+		for i = 2, #d.pts do
+			if d.cum[i] >= target then
+				local segLen = d.cum[i] - d.cum[i - 1]
+				local t = segLen > 0 and (target - d.cum[i - 1]) / segLen or 0
+				local delta = d.pts[i] - d.pts[i - 1]
+				local dir = delta.Magnitude > 1e-4 and delta.Unit or Vector3.new(0, 0, 1)
+				return d.pts[i - 1]:Lerp(d.pts[i], t), dir
+			end
+		end
+		local n = #d.pts
+		local delta = d.pts[n] - d.pts[n - 1]
+		return d.pts[n], (delta.Magnitude > 1e-4 and delta.Unit or Vector3.new(0, 0, 1))
+	end
+
+	function Auto.Describe()
+		local names = Auto.ListPaths()
+		if #names == 0 then return "No paths found. Join a match first." end
+		local parts = {}
+		for _, n in ipairs(names) do
+			local d = getPath(n)
+			if d then
+				local a, z = d.pts[1], d.pts[#d.pts]
+				table.insert(parts, string.format("%s: %d pts, %.0f studs | start (%.0f,%.0f,%.0f) -> base (%.0f,%.0f,%.0f)",
+					n, #d.pts, d.total, a.X, a.Y, a.Z, z.X, z.Y, z.Z))
+			else
+				table.insert(parts, n .. ": no Points")
+			end
+		end
+		return table.concat(parts, "\n")
+	end
+
+	function Auto.MapKey()
+		local eps = pathsFolder()
+		if not eps then return nil end
+		local k = mapKeyCache[eps]
+		if k then return k end
+		local parts = {}
+		for _, n in ipairs(Auto.ListPaths()) do
+			local d = getPath(n)
+			if d then table.insert(parts, string.format("%d_%d", #d.pts, math.floor(d.total + 0.5))) end
+		end
+		if #parts == 0 then return nil end
+		k = "map_" .. table.concat(parts, "-")
+		mapKeyCache[eps] = k
+		return k
+	end
+
+	function Auto.CurrentKey() return lastMapKey end
+
+	local function groundY(pos)
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.RespectCanCollide = true
+		local ex = {}
+		local eps = pathsFolder()
+		if eps then table.insert(ex, eps) end
+		local uf = getUnitsFolder()
+		if uf then table.insert(ex, uf) end
+		for _, n in ipairs({ "Enemies", "Mobs", "Entities", "NPCs" }) do
+			local f = workspace:FindFirstChild(n)
+			if f then table.insert(ex, f) end
+		end
+		for _, pl in ipairs(Players:GetPlayers()) do
+			if pl.Character then table.insert(ex, pl.Character) end
+		end
+		params.FilterDescendantsInstances = ex
+		local res = workspace:Raycast(pos + Vector3.new(0, 60, 0), Vector3.new(0, -200, 0), params)
+		return res and res.Position.Y or pos.Y
+	end
+
+	local function parsePcts(str)
+		local out = {}
+		for tok in tostring(str or ""):gmatch("[%d%.]+") do
+			local n = tonumber(tok)
+			if n then table.insert(out, math.clamp(n, 0, 100) / 100) end
+		end
+		return out
+	end
+
+	local function candidate(slotIdx, cfg, k, attempt, overridePct)
+		local names = Auto.ListPaths()
+		if #names == 0 then return nil end
+		local pathName = Macro.AutoPath
+		if pathName == "All" then
+			pathName = names[((k - 1 + slotIdx - 1) % #names) + 1]
+		elseif not table.find(names, pathName) then
+			pathName = names[1]
+		end
+		local d = getPath(pathName)
+		if not d then return nil end
+
+		local frac
+		if overridePct then frac = math.clamp(overridePct, 0, 1)
+		else
+			local list = parsePcts(cfg.pcts)
+			frac = list[k] or (k / ((cfg.limit or 1) + 1))
+		end
+
+		local step = (attempt + 1) // 2
+		local useRay = (attempt % 2 == 1)
+		local s = Macro.AutoSide or 7
+		local sides = { s, -s, s * 1.6, -s * 1.6, s * 0.5, -s * 0.5, 0 }
+		local side = sides[((step - 1) % #sides) + 1]
+		local nudge = NUDGES[(((step - 1) // #sides) % #NUDGES) + 1]
+
+		local p, dir = pointAt(d, frac + nudge)
+		local perp = dir:Cross(Vector3.new(0, 1, 0))
+		if perp.Magnitude < 1e-3 then perp = Vector3.new(1, 0, 0) else perp = perp.Unit end
+		local pos = p + perp * side
+		local y = useRay and groundY(pos) or p.Y
+		return Vector3.new(pos.X, y, pos.Z), pathName, math.clamp(frac + nudge, 0, 1)
+	end
+
+	local function ownedByMe(unit)
+		for _, key in ipairs({ "Owner", "OwnerName", "OwnerId", "OwnerUserId", "UserId", "Player", "PlayerName" }) do
+			local v = unit:GetAttribute(key)
+			if v == nil then
+				local ch = unit:FindFirstChild(key)
+				if ch and ch:IsA("ValueBase") then v = ch.Value end
+			end
+			if v ~= nil then
+				if typeof(v) == "Instance" then return v == LP end
+				local s = tostring(v)
+				return s == LP.Name or s == tostring(LP.UserId) or s == LP.DisplayName
+			end
+		end
+		return true
+	end
+
+	local function liveList(slotIdx)
+		local list = placed[slotIdx]
+		if not list then list = {} placed[slotIdx] = list end
+		for i = #list, 1, -1 do
+			if not list[i].Parent then table.remove(list, i) end
+		end
+		return list
+	end
+
+	local function haveCount(slotIdx) return #liveList(slotIdx) + (unknown[slotIdx] or 0) end
+
+	local function adopt(slotIdx, uid, mid)
+		if baselined[slotIdx] then return end
+		baselined[slotIdx] = true
+		local folder = getUnitsFolder()
+		if not folder then return end
+		local list = liveList(slotIdx)
+		local wantName = mid or uid
+		for _, ch in ipairs(folder:GetChildren()) do
+			if (ch.Name == wantName or ch.Name == uid) and ownedByMe(ch) and not table.find(list, ch) then
+				table.insert(list, ch)
+			end
+		end
+	end
+
+	local function readTier(root, pathNum)
+		local ok, v = pcall(function()
+			local u0 = root:FindFirstChild("U0Model")
+			local vals = u0 and u0:FindFirstChild("Values")
+			local up = vals and vals:FindFirstChild("UpgradeValues")
+			local obj = up and up:FindFirstChild("Path" .. pathNum .. "Upgrades")
+			return obj and obj.Value
+		end)
+		return ok and tonumber(v) or nil
+	end
+
+	local function fundsMsg(a, b)
+		local s = (tostring(a or "") .. " " .. tostring(b or "")):lower()
+		return s:find("enough", 1, true) or s:find("afford", 1, true) or s:find("insufficient", 1, true)
+			or s:find("money", 1, true) or s:find("yen", 1, true) or s:find("coins", 1, true)
+	end
+
+	local function refreshSlotCosts()
+		for i = 1, 7 do
+			local c = readUnitCost(i)
+			if c and c > 0 then slotCost[i] = c end
+		end
+	end
+
+	-- ====================================================================
+	-- PLACEMENT
+	-- ====================================================================
+	local function tryPlace(slotIdx, cfg, uid, mid, have, overridePct)
+		local k = have + 1
+		local key = slotIdx .. ":" .. k
+		local attempt = (tries[key] or 0) + 1
+		if attempt > MAX_ATTEMPTS then
+			giveUp[slotIdx] = true
+			info(string.format("Slot %d: no valid spot after %d tries, skipping", slotIdx, MAX_ATTEMPTS))
+			return "giveup"
+		end
+		local pos, pathName, frac = candidate(slotIdx, cfg, k, attempt, overridePct)
+		if not pos then
+			info("Can't read enemy path points (press Scan paths)")
+			return "nopath"
+		end
+		local remote = getRemote("place")
+		if not remote then
+			info("PlaceUnit remote not found")
+			return "noremote"
+		end
+
+		placeIndicator = {
+			slot = slotIdx, unit = uid, model = mid or uid, pct = frac,
+			wave = Macro.Wave or 0, at = os.clock(), attempts = attempt, result = "trying",
+		}
+
+		local folder = getUnitsFolder()
+		local before = {}
+		if folder then for _, c in ipairs(folder:GetChildren()) do before[c] = true end end
+		local yenBefore = Macro.Yen
+		local sendModel = mid or uid
+		local okCall, r1, r2 = callRemote(remote, tonumber(slotIdx) or slotIdx, sendModel, uid, pos)
+		setStatus(string.format("PlaceUnit slot=%s model=%s id=%s pos=(%.1f,%.1f,%.1f) ok=%s r1=%s r2=%s",
+			tostring(slotIdx), tostring(sendModel), tostring(uid), pos.X, pos.Y, pos.Z,
+			tostring(okCall), tostring(r1), tostring(r2)))
+
+		local reason = (tostring(r1 or "") .. " " .. tostring(r2 or "")):lower()
+		if reason:find("cannot place more", 1, true) then
+			capped[slotIdx] = true
+			placeIndicator.result = "capped"
+			info(string.format("Slot %d reached the game's placement limit", slotIdx))
+			return "capped"
+		elseif reason:find("restarting", 1, true) then
+			table.clear(capped)
+		end
+
+		local newUnit = nil
+		local dropped = false
+		local t0 = os.clock()
+		while os.clock() - t0 < 3.0 do
+			local f = getUnitsFolder()
+			if f then
+				for _, c in ipairs(f:GetChildren()) do
+					if not before[c] and ownedByMe(c) then newUnit = c break end
+				end
+			end
+			if newUnit then break end
+			if yenBefore and Macro.Yen and Macro.Yen < yenBefore then dropped = true break end
+			task.wait(0.06)
+		end
+
+		local serverOk = okCall and not fundsMsg(r1, r2)
+		if newUnit or dropped or serverOk then
+			if newUnit then
+				table.insert(liveList(slotIdx), newUnit)
+				baselined[slotIdx] = true
+			else
+				unknown[slotIdx] = (unknown[slotIdx] or 0) + 1
+			end
+			tries[key] = nil
+			if yenBefore and Macro.Yen and Macro.Yen < yenBefore then
+				slotCost[slotIdx] = yenBefore - Macro.Yen
+			end
+			placeIndicator.result = "placed"
+			placeIndicator.pct = frac
+			setStatus(string.format("Autoplay: placed slot %d (%s->%s) #%d @ %.0f%%",
+				slotIdx, uid, sendModel, k, frac * 100))
+			return "placed"
+		end
+
+		if fundsMsg(r1, r2) then
+			placeIndicator.result = "poor"
+			info(string.format("Slot %d: not enough Yen", slotIdx))
+			return "poor"
+		end
+		tries[key] = attempt
+		placeIndicator.result = "rejected"
+		info(string.format("Slot %d #%d: rejected (%s) (%d/%d)", slotIdx, k,
+			(type(r1) == "string" and r1 ~= "") and r1 or "no reply", attempt, MAX_ATTEMPTS))
+		return "failed"
+	end
+
+	-- ====================================================================
+	-- UPGRADES — multi-unit aware
+	-- ====================================================================
+	-- Iterate EVERY unit of a slot and try to bring it to `tier` on `pathNum`.
+	-- Returns true if at least one upgrade succeeded.
+	local function upgradeSlotAll(slotIdx, pathNum, tier)
+		local remote = getRemote("upgrade")
+		if not remote then return false end
+		local did = false
+		local now = os.clock()
+		for _, unit in ipairs(liveList(slotIdx)) do
+			local b = blocked[unit]
+			if not (b and b[pathNum] and b[pathNum] > now) then
+				local cur = readTier(unit, pathNum) or ((internalTier[unit] and internalTier[unit][pathNum]) or 0)
+				if cur < tier then
+					local yenBefore = Macro.Yen
+					callRemote(remote, unit:FindFirstChild("U0Model") or unit, pathNum)
+					local ok = false
+					local t0 = os.clock()
+					while os.clock() - t0 < 0.8 do
+						local after = readTier(unit, pathNum)
+						if (after and after > cur) or (yenBefore and Macro.Yen and Macro.Yen < yenBefore) then
+							ok = true
+							break
+						end
+						task.wait(0.07)
+					end
+					if ok then
+						internalTier[unit] = internalTier[unit] or {}
+						internalTier[unit][pathNum] = cur + 1
+						did = true
+					else
+						blocked[unit] = blocked[unit] or {}
+						blocked[unit][pathNum] = os.clock() + 1.5
+					end
+				end
+			end
+		end
+		return did
+	end
+
+	local function upgradePass(maxActions)
+		local any = false
+		local actions = 0
+		for slotIdx = 1, 7 do
+			local cfg = Macro.AutoSlots[slotIdx]
+			if cfg.on then
+				local uid = slotIds(slotIdx, cfg)
+				if uid then
+					adopt(slotIdx, uid, nil)
+					for path = 1, 2 do
+						local maxT = (path == 1) and cfg.p1 or cfg.p2
+						if maxT and maxT > 0 then
+							if Macro.AutoMultiUpgrade then
+								if upgradeSlotAll(slotIdx, path, maxT) then
+									any = true
+									actions += 1
+									if maxActions and actions >= maxActions then return true end
+								end
+							else
+								local list = liveList(slotIdx)
+								if list[1] then
+									local unit = list[1]
+									local cur = readTier(unit, path) or ((internalTier[unit] and internalTier[unit][path]) or 0)
+									local b = blocked[unit]
+									if cur < maxT and not (b and b[path] and b[path] > os.clock()) then
+										if upgradeSlotAll(slotIdx, path, maxT) then any = true end
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+		return any
+	end
+
+	-- ====================================================================
+	-- PLAN ENGINE (multi-unit upgrades too)
+	-- ====================================================================
+	local function planFor(slotIdx) return Macro.AutoPlans[slotIdx] or {} end
+
+	local function markDone(slotIdx, idx)
+		planDone[slotIdx] = planDone[slotIdx] or {}
+		planDone[slotIdx][idx] = true
+	end
+
+	local function isDone(slotIdx, idx)
+		local d = planDone[slotIdx]
+		return d and d[idx]
+	end
+
+	local function firstPendingPlan(slotIdx)
+		local plan = planFor(slotIdx)
+		for i, step in ipairs(plan) do
+			if not isDone(slotIdx, i) then return i, step end
+		end
+		return nil
+	end
+
+	local function tryRunPlanStep(slotIdx)
+		local idx, step = firstPendingPlan(slotIdx)
+		if not idx then return false end
+		local w = Macro.Wave or 0
+		if w < (step.wave or 0) then
+			info(string.format("Slot %d plan: waiting for wave %d (now %d)", slotIdx, step.wave or 0, w))
+			return false
+		end
+		local cfg = Macro.AutoSlots[slotIdx]
+		local uid, mid = slotIds(slotIdx, cfg)
+		if not uid then
+			info(string.format("Slot %d plan: no unit detected", slotIdx))
+			return false
+		end
+		adopt(slotIdx, uid, mid)
+
+		if step.kind == "place" then
+			local pct = step.pct or 0.5
+			local have = haveCount(slotIdx)
+			local targetCount = 0
+			for j = 1, idx do
+				local s2 = planFor(slotIdx)[j]
+				if s2 and s2.kind == "place" then targetCount += 1 end
+			end
+			if have >= targetCount then
+				markDone(slotIdx, idx)
+				return true
+			end
+			local cost = slotCost[slotIdx] or readUnitCost(slotIdx)
+			if cost and Macro.Yen and Macro.Yen < cost then
+				info(string.format("Slot %d plan: saving for place (need %s)", slotIdx, fmt(cost)))
+				return false
+			end
+			local r = tryPlace(slotIdx, cfg, uid, mid, have, pct)
+			if r == "placed" then
+				markDone(slotIdx, idx)
+				return true
+			end
+			return false
+		elseif step.kind == "up" then
+			local path = step.path or 1
+			local tier = step.tier or 1
+			local list = liveList(slotIdx)
+			if #list == 0 then
+				info(string.format("Slot %d plan: no units yet, deferring upgrade", slotIdx))
+				return false
+			end
+			if Macro.AutoMultiUpgrade then
+				-- Upgrade all units until all reach the target
+				local allAtTier = true
+				for _, unit in ipairs(list) do
+					local cur = readTier(unit, path) or ((internalTier[unit] and internalTier[unit][path]) or 0)
+					if cur < tier then allAtTier = false break end
+				end
+				if allAtTier then
+					markDone(slotIdx, idx)
+					return true
+				end
+				upgradeSlotAll(slotIdx, path, tier)
+				return false
+			else
+				-- Single-unit mode
+				local unit = list[1]
+				local cur = readTier(unit, path) or ((internalTier[unit] and internalTier[unit][path]) or 0)
+				if cur >= tier then
+					markDone(slotIdx, idx)
+					return true
+				end
+				upgradeSlotAll(slotIdx, path, tier)
+				return false
+			end
+		end
+		return false
+	end
+
+	local function planPass()
+		for slotIdx = 1, 7 do
+			local cfg = Macro.AutoSlots[slotIdx]
+			if cfg.on and #planFor(slotIdx) > 0 then
+				if tryRunPlanStep(slotIdx) then return true end
+			end
+		end
+		return false
+	end
+
+	-- ====================================================================
+	-- FREE-FLOW
+	-- ====================================================================
+	local function freePlacePass()
+		for slotIdx = 1, 7 do
+			local cfg = Macro.AutoSlots[slotIdx]
+			if cfg.on and (cfg.limit or 0) > 0 and not capped[slotIdx] and not giveUp[slotIdx] then
+				local uid, mid = slotIds(slotIdx, cfg)
+				if uid then
+					adopt(slotIdx, uid, mid)
+					local have = haveCount(slotIdx)
+					if have < cfg.limit then
+						local cost = slotCost[slotIdx] or readUnitCost(slotIdx)
+						if cost and Macro.Yen and Macro.Yen < cost then
+							info(string.format("Slot %d: saving (need %s, have %s)", slotIdx, fmt(cost), fmt(Macro.Yen)))
+							return true
+						end
+						tryPlace(slotIdx, cfg, uid, mid, have, nil)
+						return true
+					end
+				end
+			end
+		end
+		return false
+	end
+
+	function Auto.Active()
+		if not State.Alive then return false end
+		if not Macro.AutoPlay then info("Off") return false end
+		if Macro.Recording or Macro.Playing then
+			info("Paused: macro is recording/playing")
+			return false
+		end
+		if #Auto.ListPaths() == 0 then
+			info("Waiting: not in a match (no enemy path found)")
+			return false
+		end
+		if Macro.GameOver then
+			info("Paused: game over, waiting for next round")
+			return false
+		end
+		local w = Macro.Wave
+		local need = Macro.AutoStartWave or 0
+		if w ~= nil and w < need then
+			info(string.format("Waiting for wave %d (now %d)", need, w))
+			return false
+		end
+		return true
+	end
+
+	function Auto.Tick()
+		refreshSlotCosts()
+		local anyOn = false
+		for i = 1, 7 do
+			local c = Macro.AutoSlots[i]
+			if c.on and ((c.limit or 0) > 0 or #planFor(i) > 0) then anyOn = true break end
+		end
+		if not anyOn then
+			info("No slots enabled. Tap Auto setup, or switch a slot ON")
+			return
+		end
+
+		if Macro.AutoUsePlan then
+			if planPass() then return end
+			local anyPending = false
+			for i = 1, 7 do
+				if Macro.AutoSlots[i].on and firstPendingPlan(i) then anyPending = true break end
+			end
+			if anyPending then info("Running plan...") return end
+			if not Macro.AutoPlanLoop then info("Plan complete") return end
+		end
+
+		local did
+		if Macro.AutoPlaceFirst then
+			did = freePlacePass()
+			if not did and Macro.AutoUpgrade then did = upgradePass() end
+		else
+			did = Macro.AutoUpgrade and upgradePass()
+			if not did then did = freePlacePass() end
+		end
+		if not did then info("Running: everything configured is placed and upgraded") end
+	end
+
+	-- ====================================================================
+	-- CONFIG / PROFILE
+	-- ====================================================================
+	local function configTable()
+		return {
+			upgrade = Macro.AutoUpgrade, placeFirst = Macro.AutoPlaceFirst, path = Macro.AutoPath,
+			startAt = Macro.AutoStartWave, side = Macro.AutoSide, slots = Macro.AutoSlots,
+			plans = Macro.AutoPlans, usePlan = Macro.AutoUsePlan, planLoop = Macro.AutoPlanLoop,
+			multiUpgrade = Macro.AutoMultiUpgrade,
+		}
+	end
+
+	local function applyConfig(a)
+		if type(a.upgrade) == "boolean" then Macro.AutoUpgrade = a.upgrade end
+		if type(a.placeFirst) == "boolean" then Macro.AutoPlaceFirst = a.placeFirst end
+		if type(a.path) == "string" then Macro.AutoPath = a.path end
+		if type(a.usePlan) == "boolean" then Macro.AutoUsePlan = a.usePlan end
+		if type(a.planLoop) == "boolean" then Macro.AutoPlanLoop = a.planLoop end
+		if type(a.multiUpgrade) == "boolean" then Macro.AutoMultiUpgrade = a.multiUpgrade end
+		if tonumber(a.startAt) then Macro.AutoStartWave = math.clamp(math.floor(a.startAt), 0, 999) end
+		if tonumber(a.side) then Macro.AutoSide = math.clamp(a.side, 0, 60) end
+		if type(a.slots) == "table" then
+			for i = 1, 7 do
+				local s, dst = a.slots[i], Macro.AutoSlots[i]
+				if type(s) == "table" then
+					if type(s.on) == "boolean" then dst.on = s.on end
+					if tonumber(s.limit) then dst.limit = math.clamp(math.floor(s.limit), 0, 50) end
+					if type(s.pcts) == "string" then dst.pcts = s.pcts end
+					if tonumber(s.p1) then dst.p1 = math.clamp(math.floor(s.p1), 0, 20) end
+					if tonumber(s.p2) then dst.p2 = math.clamp(math.floor(s.p2), 0, 20) end
+					if type(s.uid) == "string" then dst.uid = s.uid end
+				end
+			end
+		end
+		if type(a.plans) == "table" then
+			for i = 1, 7 do
+				local plan = a.plans[i]
+				if type(plan) == "table" then
+					Macro.AutoPlans[i] = {}
+					for _, p in ipairs(plan) do
+						if type(p) == "table" then
+							table.insert(Macro.AutoPlans[i], {
+								wave = math.clamp(tonumber(p.wave) or 0, 0, 999),
+								kind = (p.kind == "up" or p.kind == "place") and p.kind or "place",
+								path = (p.path == 1 or p.path == 2) and p.path or 1,
+								tier = math.clamp(tonumber(p.tier) or 1, 1, 20),
+								pct = math.clamp(tonumber(p.pct) or 0.5, 0, 1),
+							})
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local function ensureDir()
+		if type(makefolder) ~= "function" then return end
+		pcall(function()
+			if type(isfolder) == "function" then
+				if not isfolder(FOLDER) then makefolder(FOLDER) end
+				if not isfolder(AUTO_DIR) then makefolder(AUTO_DIR) end
+			else
+				makefolder(FOLDER)
+				makefolder(AUTO_DIR)
+			end
+		end)
+	end
+
+	local function writeCfg(path)
+		if type(writefile) ~= "function" then return false end
+		ensureDir()
+		local ok, enc = pcall(HttpService.JSONEncode, HttpService, configTable())
+		if not ok then return false end
+		return (pcall(writefile, path, enc))
+	end
+
+	function Auto.LoadFile(path)
+		if type(readfile) ~= "function" or type(isfile) ~= "function" or not isfile(path) then return false end
+		local okR, raw = pcall(readfile, path)
+		if not okR then return false end
+		local okD, d = pcall(HttpService.JSONDecode, HttpService, raw)
+		if not okD or type(d) ~= "table" then return false end
+		applyConfig(d)
+		if Auto.OnConfig then pcall(Auto.OnConfig) end
+		return true
+	end
+
+	function Auto.SaveMap()
+		if lastMapKey then writeCfg(AUTO_DIR .. "/" .. lastMapKey .. ".json") end
+	end
+	function Auto.SaveProfile(name) return writeCfg(AUTO_DIR .. "/" .. sanitize(name)) end
+	function Auto.LoadProfile(name) return Auto.LoadFile(AUTO_DIR .. "/" .. sanitize(name)) end
+	function Auto.DeleteProfile(name)
+		if type(delfile) ~= "function" then return false end
+		return (pcall(delfile, AUTO_DIR .. "/" .. name))
+	end
+	function Auto.ListProfiles()
+		local out = {}
+		if type(listfiles) == "function" and (type(isfolder) ~= "function" or isfolder(AUTO_DIR)) then
+			local ok, files = pcall(listfiles, AUTO_DIR)
+			if ok and type(files) == "table" then
+				for _, f in ipairs(files) do
+					local name = tostring(f):match("([^/\\]+)$")
+					if name and name:match("%.json$") then table.insert(out, name) end
+				end
+			end
+		end
+		table.sort(out)
+		return out
+	end
+
+	Macro.OnAutoChanged = function() Auto.SaveMap() end
+
+	local function checkMap(force)
+		local key = Auto.MapKey()
+		if not key then
+			lastMapKey = nil
+			return
+		end
+		if force or key ~= lastMapKey then
+			lastMapKey = key
+			if Auto.LoadFile(AUTO_DIR .. "/" .. key .. ".json") then
+				setStatus("Autoplay: loaded saved config for this map")
+			else
+				Auto.SaveMap()
+			end
+		end
+	end
+
+	-- Auto-rescan on wave 0: reload config for the (possibly new) map
+	table.insert(mapRescanCallbacks, function(sig)
+		task.spawn(function()
+			-- Wait a moment for the map geometry to load
+			task.wait(0.5)
+			local key = Auto.MapKey()
+			if key then
+				if key ~= lastMapKey then
+					lastMapKey = key
+					if Auto.LoadFile(AUTO_DIR .. "/" .. key .. ".json") then
+						setStatus("Autoplay: new map detected at wave 0 -> loaded its config")
+					else
+						Auto.SaveMap()
+					end
+				end
+			end
+		end)
+	end)
+
+	function Auto.Setup()
+		local n = 0
+		for i = 1, 7 do
+			local cfg = Macro.AutoSlots[i]
+			if slotIds(i, cfg) then
+				cfg.on = true
+				if (cfg.limit or 0) <= 0 then cfg.limit = 2 end
+				if (cfg.p1 or 0) <= 0 and (cfg.p2 or 0) <= 0 then cfg.p1 = 5 end
+				n += 1
+			end
+		end
+		if Auto.OnConfig then pcall(Auto.OnConfig) end
+		return n
+	end
+
+	Macro.OnRoundReset = function()
+		table.clear(tries)
+		table.clear(giveUp)
+		table.clear(capped)
+		table.clear(slotCost)
+		table.clear(placed)
+		table.clear(unknown)
+		table.clear(baselined)
+		table.clear(blocked)
+		table.clear(pathCache)
+		table.clear(planDone)
+		table.clear(planState)
+	end
+	Macro.OnWaveChange = function()
+		table.clear(tries)
+		table.clear(giveUp)
+	end
+
+	task.spawn(function()
+		while State.Alive do
+			task.wait(0.45)
+			if #Auto.ListPaths() > 0 then
+				pcall(checkMap, false)
+			else
+				lastMapKey = nil
+			end
+			if Auto.Active() then
+				local ok, err = pcall(Auto.Tick)
+				if not ok then
+					info("Error: " .. tostring(err))
+					setStatus("Autoplay error: " .. tostring(err))
+				end
+			end
+		end
+	end)
+end
+
+-- ============================================================================
 -- 7. UI
 -- ============================================================================
 local C = {
-	bg = Color3.fromRGB(15, 16, 24), field = Color3.fromRGB(22, 24, 36), dark = Color3.fromRGB(32, 35, 52),
-	accent = Color3.fromRGB(98, 46, 182), stroke = Color3.fromRGB(165, 85, 255),
-	green = Color3.fromRGB(42, 168, 108), red = Color3.fromRGB(218, 68, 96), blue = Color3.fromRGB(42, 118, 168),
-	text = Color3.fromRGB(242, 244, 255), dim = Color3.fromRGB(165, 173, 205), ok = Color3.fromRGB(115, 232, 165),
+	bg = Color3.fromRGB(14, 15, 22), side = Color3.fromRGB(19, 20, 31), field = Color3.fromRGB(24, 26, 38),
+	dark = Color3.fromRGB(34, 37, 54), accent = Color3.fromRGB(98, 46, 182), accentDim = Color3.fromRGB(56, 38, 102),
+	stroke = Color3.fromRGB(165, 85, 255), green = Color3.fromRGB(42, 168, 108), red = Color3.fromRGB(218, 68, 96),
+	blue = Color3.fromRGB(42, 118, 168), text = Color3.fromRGB(242, 244, 255), dim = Color3.fromRGB(165, 173, 205),
+	ok = Color3.fromRGB(115, 232, 165), head = Color3.fromRGB(195, 165, 255),
 }
 
-local function new(class: string, props, parent)
+local function new(class, props, parent)
 	local i = Instance.new(class)
 	for k, v in pairs(props) do i[k] = v end
 	i.Parent = parent
 	return i
 end
 local function round(i, r) new("UICorner", { CornerRadius = UDim.new(0, r or 6) }, i) end
+
+local ords = setmetatable({}, { __mode = "k" })
+local function nextOrd(p) ords[p] = (ords[p] or 0) + 1 return ords[p] end
+
+local HALF = UDim2.new(0.5, -3, 1, 0)
+local THIRD = UDim2.new(1 / 3, -4, 1, 0)
+
+local function heading(parent, text)
+	return new("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 11,
+		TextColor3 = C.head, TextXAlignment = Enum.TextXAlignment.Left, Text = string.upper(text),
+		LayoutOrder = nextOrd(parent),
+	}, parent)
+end
+
+local function label(parent, text, color, h)
+	local l = new("TextLabel", {
+		Size = UDim2.new(1, 0, 0, h or 26), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium, TextSize = 11,
+		TextColor3 = color or C.dim, Text = text, TextXAlignment = Enum.TextXAlignment.Left, TextWrapped = true,
+		LayoutOrder = nextOrd(parent),
+	}, parent)
+	round(l)
+	new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, l)
+	return l
+end
+
+local function row(parent, h)
+	local r = new("Frame", { Size = UDim2.new(1, 0, 0, h or 32), BackgroundTransparency = 1, LayoutOrder = nextOrd(parent) }, parent)
+	new("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder,
+	}, r)
+	return r
+end
+
+local function button(parent, text, color, cb, size)
+	local b = new("TextButton", {
+		Size = size or UDim2.new(1, 0, 0, 32), BackgroundColor3 = color, Font = Enum.Font.GothamBold, TextSize = 12,
+		TextColor3 = Color3.new(1, 1, 1), Text = text, LayoutOrder = nextOrd(parent),
+	}, parent)
+	round(b)
+	track(b.MouseButton1Click:Connect(function() pcall(cb) end))
+	return b
+end
+
+local toggleRepaints = {}
+local function toggle(parent, text, key, onChange, size)
+	local b
+	local function paint()
+		b.Text = text .. ": " .. (Macro[key] and "ON" or "OFF")
+		b.BackgroundColor3 = Macro[key] and C.accent or C.dark
+	end
+	b = button(parent, text, C.dark, function()
+		Macro[key] = not Macro[key]
+		paint()
+		if onChange then onChange(Macro[key]) end
+		saveSettings()
+	end, size)
+	b.TextSize = 11
+	table.insert(toggleRepaints, paint)
+	paint()
+	return b
+end
+
+local function box(parent, placeholder, default, onDone)
+	local tb = new("TextBox", {
+		Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium, TextSize = 11,
+		TextColor3 = C.text, PlaceholderText = placeholder, Text = default or "", ClearTextOnFocus = false,
+		TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrd(parent),
+	}, parent)
+	round(tb)
+	new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, tb)
+	track(tb.FocusLost:Connect(function() pcall(onDone, tb.Text) end))
+	return tb
+end
+
+local function savedMacroNames()
+	local out = {}
+	if type(listfiles) == "function" and (type(isfolder) ~= "function" or isfolder(FOLDER)) then
+		local ok, files = pcall(listfiles, FOLDER)
+		if ok and type(files) == "table" then
+			for _, f in ipairs(files) do
+				local name = tostring(f):match("([^/\\]+)$")
+				if name and name:match("%.json$") then table.insert(out, name) end
+			end
+		end
+	end
+	table.sort(out)
+	return out
+end
 
 task.spawn(function()
 	local pg = LP:WaitForChild("PlayerGui", 15)
@@ -922,32 +2158,43 @@ task.spawn(function()
 		if old then old:Destroy() end
 	end
 
-	local gui = new("ScreenGui", { Name = "VortexRecorderGui", ResetOnSpawn = false }, host)
+	local gui = new("ScreenGui", { Name = "VortexRecorderGui", ResetOnSpawn = false, DisplayOrder = 1000, ZIndexBehavior = Enum.ZIndexBehavior.Sibling }, host)
+	local cam = workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local W, H = math.min(640, vp.X - 20), math.min(480, vp.Y - 20)
 
 	local panel = new("Frame", {
-		Size = UDim2.fromOffset(350, 470), Position = UDim2.new(0, 16, 0.5, -235),
-		BackgroundColor3 = C.bg, BorderSizePixel = 0,
+		Size = UDim2.fromOffset(W, H), Position = UDim2.new(0.5, -W / 2, 0.5, -H / 2),
+		BackgroundColor3 = C.bg, BorderSizePixel = 0, ClipsDescendants = true,
 	}, gui)
 	round(panel, 10)
 	new("UIStroke", { Color = C.stroke, Thickness = 1.4 }, panel)
 
-	local header = new("TextLabel", {
-		Size = UDim2.new(1, -44, 0, 36), Position = UDim2.new(0, 10, 0, 0), BackgroundTransparency = 1,
+	local header = new("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = C.side, BorderSizePixel = 0, Active = true }, panel)
+	round(header, 10)
+	new("TextLabel", {
+		Size = UDim2.new(1, -90, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1,
 		Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left,
-		Text = "VORTEX MACRO v2" .. (HAS_HOOK and "  (hook)" or "  (NO HOOK)"), Active = true,
-	}, panel)
+		Text = "VORTEX MACRO v3.4" .. (HAS_HOOK and "   (hook active)" or "   (NO HOOK)"),
+	}, header)
+	local minBtn = new("TextButton", {
+		Size = UDim2.fromOffset(26, 24), Position = UDim2.new(1, -66, 0, 5), BackgroundColor3 = C.dark,
+		Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = C.text, Text = "-",
+	}, header)
+	round(minBtn)
+	local exitBtn = new("TextButton", {
+		Size = UDim2.fromOffset(26, 24), Position = UDim2.new(1, -34, 0, 5), BackgroundColor3 = C.dark,
+		Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = Color3.fromRGB(238, 82, 108), Text = "X",
+	}, header)
+	round(exitBtn)
 
-	-- dragging
 	local dragging, dragStart, startPos = false, nil, nil
 	track(header.InputBegan:Connect(function(i)
 		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
 			dragging, dragStart, startPos = true, i.Position, panel.Position
 			local c
 			c = i.Changed:Connect(function()
-				if i.UserInputState == Enum.UserInputState.End then
-					dragging = false
-					c:Disconnect()
-				end
+				if i.UserInputState == Enum.UserInputState.End then dragging = false c:Disconnect() end
 			end)
 		end
 	end))
@@ -957,145 +2204,605 @@ task.spawn(function()
 			panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
 		end
 	end))
+	track(UserInputService.InputBegan:Connect(function(i, gp)
+		if not gp and i.KeyCode == Enum.KeyCode.RightShift then panel.Visible = not panel.Visible end
+	end))
 
-	local exitBtn = new("TextButton", {
-		Size = UDim2.fromOffset(26, 24), Position = UDim2.new(1, -34, 0, 6), BackgroundColor3 = C.dark,
-		Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = Color3.fromRGB(238, 82, 108), Text = "X",
-	}, panel)
-	round(exitBtn)
+	local body = new("Frame", { Size = UDim2.new(1, 0, 1, -34), Position = UDim2.new(0, 0, 0, 34), BackgroundTransparency = 1 }, panel)
+	local side = new("Frame", { Size = UDim2.new(0, 112, 1, -30), BackgroundColor3 = C.side, BorderSizePixel = 0 }, body)
+	new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, side)
+	new("UIPadding", { PaddingTop = UDim.new(0, 8), PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }, side)
 
-	local list = new("ScrollingFrame", {
-		Size = UDim2.new(1, -16, 1, -86), Position = UDim2.new(0, 8, 0, 40), BackgroundTransparency = 1,
-		BorderSizePixel = 0, ScrollBarThickness = 3, AutomaticCanvasSize = Enum.AutomaticSize.Y,
-		CanvasSize = UDim2.new(), 
-	}, panel)
-	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, list)
+	local content = new("Frame", { Size = UDim2.new(1, -118, 1, -30), Position = UDim2.new(0, 116, 0, 0), BackgroundTransparency = 1 }, body)
 
-	local order = 0
-	local function nextOrder() order += 1 return order end
+	local statusLbl = new("TextLabel", {
+		Size = UDim2.new(1, -12, 0, 22), Position = UDim2.new(0, 6, 1, -26), BackgroundColor3 = C.field,
+		Font = Enum.Font.GothamMedium, TextSize = 10, TextColor3 = C.ok, TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd, Text = "Status: " .. Macro.Status,
+	}, body)
+	round(statusLbl)
+	new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, statusLbl)
 
-	local function label(text, color)
-		local l = new("TextLabel", {
-			Size = UDim2.new(1, -4, 0, 22), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium,
-			TextSize = 11, TextColor3 = color, Text = text, LayoutOrder = nextOrder(),
-		}, list)
-		round(l)
-		return l
+	local pages, tabBtns = {}, {}
+	local refreshLibrary = function() end
+	local refreshProfiles = function() end
+	local refreshPlans = function() end
+
+	local function selectTab(name)
+		for n, p in pairs(pages) do p.Visible = (n == name) end
+		for n, b in pairs(tabBtns) do
+			b.BackgroundColor3 = (n == name) and C.accent or C.dark
+			b.TextColor3 = (n == name) and Color3.new(1, 1, 1) or C.dim
+		end
+		if name == "Library" then refreshLibrary() end
+		if name == "Autoplay" then refreshProfiles() refreshPlans() end
 	end
-	local function button(text, color, cb)
+
+	for idx, name in ipairs({ "Macro", "Autoplay", "Plans", "Library", "Webhook", "Misc" }) do
 		local b = new("TextButton", {
-			Size = UDim2.new(1, -4, 0, 30), BackgroundColor3 = color, Font = Enum.Font.GothamBold,
-			TextSize = 11, TextColor3 = Color3.new(1, 1, 1), Text = text, LayoutOrder = nextOrder(),
-		}, list)
+			Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = C.dark, Font = Enum.Font.GothamBold, TextSize = 12,
+			TextColor3 = C.dim, Text = name, LayoutOrder = idx,
+		}, side)
 		round(b)
-		track(b.MouseButton1Click:Connect(function() pcall(cb) end))
-		return b
-	end
-	local function toggle(text, key, onChange)
-		local b
-		local function paint()
-			b.Text = text .. ": " .. (Macro[key] and "ON" or "OFF")
-			b.BackgroundColor3 = Macro[key] and C.accent or C.dark
-		end
-		b = button(text, C.dark, function()
-			Macro[key] = not Macro[key]
-			paint()
-			if onChange then onChange(Macro[key]) end
-			saveSettings()
-		end)
-		paint()
-		return b
+		tabBtns[name] = b
+		local p = new("ScrollingFrame", {
+			Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
+			AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), Visible = false,
+		}, content)
+		new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, p)
+		new("UIPadding", {
+			PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8), PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 12),
+		}, p)
+		pages[name] = p
+		track(b.MouseButton1Click:Connect(function() selectTab(name) end))
 	end
 
-	local hudLbl = label("Yen: -- | Wave: -- | Steps: 0", C.dim)
-	local nextLbl = label("Next Step Need: -- Yen", Color3.fromRGB(195, 165, 255))
+	-- TAB: Macro
+	local mp = pages.Macro
+	local hudLbl = label(mp, "Yen: -- | Wave: -- | Steps: 0", C.text)
+	local nextLbl = label(mp, "Next Step Need: -- Yen", C.head)
+	local macroSess = label(mp, sessionText(), C.dim)
 
-	local fileBox = new("TextBox", {
-		Size = UDim2.new(1, -4, 0, 28), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium, TextSize = 11,
-		TextColor3 = C.text, PlaceholderText = "JSON filename (VortexMacros/)", Text = Macro.FileName,
-		ClearTextOnFocus = false, LayoutOrder = nextOrder(),
-	}, list)
-	round(fileBox)
-	track(fileBox.FocusLost:Connect(function() Macro.FileName = fileBox.Text end))
-
-	-- dropdown
-	local selectBtn
-	local dropdown = new("ScrollingFrame", {
-		Size = UDim2.new(1, -4, 0, 96), BackgroundColor3 = C.field, ScrollBarThickness = 3, BorderSizePixel = 0,
-		AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), Visible = false,
-		LayoutOrder = nextOrder() + 1, -- sits right after the select button
-	}, list)
-	round(dropdown)
-	new("UIListLayout", { Padding = UDim.new(0, 3) }, dropdown)
-
-	local function rebuildDropdown()
-		for _, ch in ipairs(dropdown:GetChildren()) do
-			if ch:IsA("TextButton") then ch:Destroy() end
-		end
-		for _, fname in ipairs(listSavedMacros()) do
-			local item = new("TextButton", {
-				Size = UDim2.new(1, -4, 0, 24), Font = Enum.Font.GothamMedium, TextSize = 10, TextColor3 = C.text,
-				BackgroundColor3 = (fname == Macro.FileName) and C.accent or C.dark, Text = fname,
-			}, dropdown)
-			round(item, 5)
-			item.MouseButton1Click:Connect(function()
-				Macro.FileName = fname
-				fileBox.Text = fname
-				selectBtn.Text = "Select Macro: " .. fname .. " v"
-				dropdown.Visible = false
-				setStatus("Selected macro: " .. fname)
-			end)
-		end
-	end
-	order -= 1 -- reserve: dropdown must come after the select button
-	selectBtn = button("Select Macro: " .. Macro.FileName .. " v", C.dark, function()
-		dropdown.Visible = not dropdown.Visible
-		if dropdown.Visible then rebuildDropdown() end
-	end)
-	order += 1
-
-	local recBtn = button("Record Macro: OFF", C.accent, function()
+	local ctl = row(mp)
+	local recBtn = button(ctl, "Record Macro: OFF", C.accent, function()
 		if Macro.Recording then Macro:StopRecording() else Macro:StartRecording() end
-	end)
-	local playBtn = button("Playback Macro (From Step 1)", C.green, function()
-		if Macro.Playing then
-			Macro:Stop()
-			setStatus("Playback stopped")
-		else
-			Macro:Play()
-		end
-	end)
+	end, HALF)
+	local playBtn = button(ctl, "Playback (From Step 1)", C.green, function()
+		if Macro.Playing then Macro:Stop() setStatus("Playback stopped") else Macro:Play() end
+	end, HALF)
 
-	toggle("Wave 0 -> Start on Wave 1", "Loop")
-	toggle("Auto-Save Final Wave (Rec)", "AutoSaveFinal")
-	toggle("Auto 2x Speed (Once/Round)", "Auto2x", function(on)
+	heading(mp, "Automation")
+	toggle(mp, "Wave 0 -> Start on Wave 1", "Loop")
+	toggle(mp, "Auto-Save Final Wave (while recording)", "AutoSaveFinal")
+	toggle(mp, "Auto 2x Speed (once per round)", "Auto2x", function(on)
 		Macro.Ran2x = false
 		if on and Macro.Wave and Macro.Wave >= 1 then task.spawn(applySpeedOnce) end
 	end)
 
-	button("Save JSON to Workspace", C.accent, function()
-		Macro:Save(fileBox.Text)
-		if dropdown.Visible then rebuildDropdown() end
-	end)
-	button("Load JSON from Workspace", C.dark, function()
-		if Macro:Load(fileBox.Text) then
-			selectBtn.Text = "Select Macro: " .. Macro.FileName .. " v"
+	-- TAB: Autoplay
+	local ap = pages.Autoplay
+	local slotRepaints = {}
+
+	-- Live placement indicator
+	local indicator = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 44), BackgroundColor3 = C.dark, LayoutOrder = nextOrd(ap),
+	}, ap)
+	round(indicator)
+	new("UIPadding", { PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6),
+		PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, indicator)
+	local indicatorText = new("TextLabel", {
+		Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamBold,
+		TextSize = 11, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+		TextWrapped = true, Text = "Placement indicator: idle",
+	}, indicator)
+
+	toggle(ap, "AUTOPLAY", "AutoPlay", function(on)
+		if on then
+			local any = false
+			for i = 1, 7 do
+				if Macro.AutoSlots[i].on then any = true end
+			end
+			if not any then
+				local n = Auto.Setup()
+				setStatus(n > 0 and string.format("Autoplay ON: switched on %d detected slots", n)
+					or "Autoplay ON: no units detected, type a Unit ID into a slot")
+			else
+				setStatus("Autoplay ON")
+			end
+		else
+			setStatus("Autoplay OFF")
 		end
 	end)
+	local autoStatus = label(ap, Auto.State, C.ok, 38)
+	Auto.OnInfo = function(s) autoStatus.Text = s end
 
-	local webhookBox = new("TextBox", {
-		Size = UDim2.new(1, -4, 0, 28), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium, TextSize = 11,
-		TextColor3 = C.text, PlaceholderText = "Discord webhook URL", Text = Macro.Webhook,
-		ClearTextOnFocus = false, LayoutOrder = nextOrder(),
-	}, list)
-	round(webhookBox)
-	track(webhookBox.FocusLost:Connect(function()
-		Macro.Webhook = tostring(webhookBox.Text):match("^%s*(.-)%s*$")
+	local apr = row(ap)
+	toggle(apr, "Auto upgrade", "AutoUpgrade", nil, HALF)
+	toggle(apr, "Place first", "AutoPlaceFirst", nil, HALF)
+
+	local apr2 = row(ap)
+	toggle(apr2, "Use Plan engine", "AutoUsePlan", nil, HALF)
+	toggle(apr2, "Plan -> free-flow after", "AutoPlanLoop", nil, HALF)
+
+	local apr3 = row(ap)
+	toggle(apr3, "Upgrade ALL copies of unit", "AutoMultiUpgrade", nil, UDim2.new(1, 0, 1, 0))
+
+	local capRow = row(ap, 14)
+	for _, t in ipairs({ "Enemy path", "Start at wave", "Side offset (studs)" }) do
+		new("TextLabel", {
+			Size = THIRD, BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 10, TextColor3 = C.dim,
+			Text = t, LayoutOrder = nextOrd(capRow),
+		}, capRow)
+	end
+	local ctl2 = row(ap)
+	local pathBtn
+	pathBtn = button(ctl2, "Path: " .. tostring(Macro.AutoPath), C.dark, function()
+		local opts = { "All" }
+		for _, n in ipairs(Auto.ListPaths()) do table.insert(opts, n) end
+		local cur = table.find(opts, Macro.AutoPath) or 0
+		Macro.AutoPath = opts[(cur % #opts) + 1]
+		pathBtn.Text = "Path: " .. Macro.AutoPath
 		saveSettings()
-	end))
-	toggle("Webhook (every game)", "WebhookOn")
-	button("Send Test Webhook", C.blue, function()
-		Macro.Webhook = tostring(webhookBox.Text):match("^%s*(.-)%s*$")
+	end, THIRD)
+	table.insert(slotRepaints, function() pathBtn.Text = "Path: " .. tostring(Macro.AutoPath) end)
+
+	local function cellBox(parent, size, get, lo, hi, set)
+		local tb = new("TextBox", {
+			Size = size, BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium, TextSize = 10, TextColor3 = C.text,
+			Text = tostring(get()), ClearTextOnFocus = false, LayoutOrder = nextOrd(parent),
+		}, parent)
+		round(tb, 5)
+		local function repaint() tb.Text = tostring(get()) end
+		table.insert(slotRepaints, repaint)
+		track(tb.FocusLost:Connect(function()
+			local n = tonumber(tb.Text)
+			if n then set(math.clamp(n, lo, hi)) end
+			repaint()
+			saveSettings()
+		end))
+		return tb
+	end
+	cellBox(ctl2, THIRD, function() return Macro.AutoStartWave end, 0, 999, function(n) Macro.AutoStartWave = math.floor(n) end)
+	cellBox(ctl2, THIRD, function() return Macro.AutoSide end, 0, 60, function(n) Macro.AutoSide = n end)
+
+	local scanInfo
+	local br = row(ap)
+	button(br, "Auto setup (detect + enable)", C.green, function()
+		local n = Auto.Setup()
+		saveSettings()
+		scanInfo.Text = "Slots: " .. Auto.SlotReport()
+		setStatus(n > 0 and string.format("Auto setup: %d slots enabled", n) or "Auto setup: no units detected")
+	end, HALF)
+	button(br, "Rescan map now", C.blue, function()
+		scanInfo.Text = Auto.Describe() .. "\nSlots: " .. Auto.SlotReport()
+		for _, f in ipairs(slotRepaints) do f() end
+		setStatus("Map rescanned: " .. (#Auto.ListPaths()) .. " path(s)")
+	end, HALF)
+	scanInfo = label(ap, "Wave 0 auto-rescans the map and reloads the config for it.", C.dim, 40)
+
+	heading(ap, "Slots")
+	local WC = { slot = 36, on = 40, uid = 76, limit = 38, p1 = 38, p2 = 38 }
+	local FIXED = WC.slot + WC.on + WC.uid + WC.limit + WC.p1 + WC.p2 + 6 * 4
+
+	local function headCell(parent, w, text)
+		return new("TextLabel", {
+			Size = w and UDim2.new(0, w, 1, 0) or UDim2.new(1, -FIXED, 1, 0), BackgroundTransparency = 1,
+			Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = C.dim, Text = text, LayoutOrder = nextOrd(parent),
+		}, parent)
+	end
+	local hr = row(ap, 16)
+	hr:FindFirstChildOfClass("UIListLayout").Padding = UDim.new(0, 4)
+	headCell(hr, WC.slot, "Slot")
+	headCell(hr, WC.on, "On")
+	headCell(hr, WC.uid, "Unit")
+	headCell(hr, WC.limit, "Limit")
+	headCell(hr, WC.p1, "Max P1")
+	headCell(hr, WC.p2, "Max P2")
+	headCell(hr, nil, "Path % (e.g. 20,50,80)")
+
+	for i = 1, 7 do
+		local cfg = Macro.AutoSlots[i]
+		local sr = row(ap, 28)
+		sr:FindFirstChildOfClass("UIListLayout").Padding = UDim.new(0, 4)
+		new("TextLabel", {
+			Size = UDim2.new(0, WC.slot, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 11,
+			TextColor3 = C.text, Text = "Slot " .. i, LayoutOrder = nextOrd(sr),
+		}, sr)
+		local onB = new("TextButton", {
+			Size = UDim2.new(0, WC.on, 1, 0), Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = Color3.new(1, 1, 1),
+			BackgroundColor3 = C.dark, Text = "OFF", LayoutOrder = nextOrd(sr),
+		}, sr)
+		round(onB, 5)
+		local function paintOn()
+			onB.Text = cfg.on and "ON" or "OFF"
+			onB.BackgroundColor3 = cfg.on and C.green or C.dark
+		end
+		paintOn()
+		table.insert(slotRepaints, paintOn)
+		track(onB.MouseButton1Click:Connect(function()
+			cfg.on = not cfg.on
+			paintOn()
+			saveSettings()
+		end))
+
+		local ub = new("TextBox", {
+			Size = UDim2.new(0, WC.uid, 1, 0), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium, TextSize = 10,
+			TextColor3 = C.text, PlaceholderText = "auto", Text = cfg.uid or "", ClearTextOnFocus = false,
+			TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = nextOrd(sr),
+		}, sr)
+		round(ub, 5)
+		table.insert(slotRepaints, function()
+			ub.Text = cfg.uid or ""
+			ub.PlaceholderText = Auto.SlotUid(i) or "auto"
+		end)
+		track(ub.FocusLost:Connect(function()
+			cfg.uid = (tostring(ub.Text):gsub("%s+", ""))
+			ub.Text = cfg.uid
+			saveSettings()
+		end))
+
+		cellBox(sr, UDim2.new(0, WC.limit, 1, 0), function() return cfg.limit end, 0, 50, function(n) cfg.limit = math.floor(n) end)
+		cellBox(sr, UDim2.new(0, WC.p1, 1, 0), function() return cfg.p1 end, 0, 20, function(n) cfg.p1 = math.floor(n) end)
+		cellBox(sr, UDim2.new(0, WC.p2, 1, 0), function() return cfg.p2 end, 0, 20, function(n) cfg.p2 = math.floor(n) end)
+
+		local pb = new("TextBox", {
+			Size = UDim2.new(1, -FIXED, 1, 0), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium, TextSize = 10,
+			TextColor3 = C.text, PlaceholderText = "auto spread", Text = cfg.pcts or "", ClearTextOnFocus = false,
+			TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrd(sr),
+		}, sr)
+		round(pb, 5)
+		table.insert(slotRepaints, function() pb.Text = cfg.pcts or "" end)
+		track(pb.FocusLost:Connect(function()
+			local cleaned = tostring(pb.Text):gsub("[^%d%.,%s]", "")
+			cfg.pcts = cleaned
+			pb.Text = cleaned
+			saveSettings()
+		end))
+	end
+
+	label(ap, "Limit = units to place. Max P1/P2 = highest upgrade tier per path (0 = skip). Path % = spot along the path. Multi-unit toggle upgrades every copy of the slot's unit.", C.dim, 62)
+
+	heading(ap, "Saved autoplay configs")
+	local profBox = box(ap, "config name", "my_config", function() end)
+	local pr = row(ap)
+	button(pr, "Save config", C.accent, function()
+		if Auto.SaveProfile(profBox.Text) then
+			setStatus("Saved autoplay config: " .. profBox.Text)
+		else
+			setStatus("Could not save the config (no writefile?)")
+		end
+		refreshProfiles()
+	end, HALF)
+	button(pr, "Refresh list", C.dark, function() refreshProfiles() end, HALF)
+	local profList = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+		LayoutOrder = nextOrd(ap),
+	}, ap)
+	new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, profList)
+
+	refreshProfiles = function()
+		for _, ch in ipairs(profList:GetChildren()) do
+			if ch:IsA("Frame") then ch:Destroy() end
+		end
+		local names = Auto.ListProfiles()
+		local curMap = Auto.CurrentKey() and (Auto.CurrentKey() .. ".json") or nil
+		if #names == 0 then
+			local empty = new("Frame", { Size = UDim2.new(1, 0, 0, 22), BackgroundTransparency = 1, LayoutOrder = 1 }, profList)
+			new("TextLabel", {
+				Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 11,
+				TextColor3 = C.dim, TextXAlignment = Enum.TextXAlignment.Left, Text = "No saved configs yet.",
+			}, empty)
+			return
+		end
+		for i, name in ipairs(names) do
+			local isMap = (name == curMap)
+			local r = new("Frame", {
+				Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = isMap and C.accentDim or C.field, LayoutOrder = i,
+			}, profList)
+			round(r)
+			new("TextLabel", {
+				Size = UDim2.new(1, -140, 1, 0), Position = UDim2.fromOffset(8, 0), BackgroundTransparency = 1,
+				Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				Text = name:gsub("%.json$", "") .. (isMap and "   (this map)" or ""),
+			}, r)
+			local loadB = new("TextButton", {
+				Size = UDim2.fromOffset(60, 22), Position = UDim2.new(1, -130, 0.5, -11), BackgroundColor3 = C.accent,
+				Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = Color3.new(1, 1, 1), Text = "Load",
+			}, r)
+			round(loadB, 5)
+			local delB = new("TextButton", {
+				Size = UDim2.fromOffset(60, 22), Position = UDim2.new(1, -66, 0.5, -11), BackgroundColor3 = C.dark,
+				Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.red, Text = "Delete",
+			}, r)
+			round(delB, 5)
+			track(loadB.MouseButton1Click:Connect(function()
+				if Auto.LoadProfile(name) then
+					saveSettings()
+					setStatus("Loaded autoplay config: " .. name)
+				else
+					setStatus("Could not load " .. name)
+				end
+			end))
+			local armed = false
+			track(delB.MouseButton1Click:Connect(function()
+				if not armed then
+					armed = true
+					delB.Text = "Sure?"
+					task.delay(2.5, function()
+						if armed and delB.Parent then armed = false delB.Text = "Delete" end
+					end)
+					return
+				end
+				setStatus(Auto.DeleteProfile(name) and ("Deleted " .. name) or "Delete failed")
+				refreshProfiles()
+			end))
+		end
+	end
+
+	Auto.OnConfig = function()
+		for _, f in ipairs(toggleRepaints) do pcall(f) end
+		for _, f in ipairs(slotRepaints) do pcall(f) end
+	end
+	Auto.OnConfig()
+
+	-- =========================================================
+	-- TAB: PLANS
+	-- =========================================================
+	local planPage = pages.Plans
+	heading(planPage, "Wave plan (per slot)")
+	local planHelp = label(planPage,
+		"Steps run in order. Each row says: when wave >= N, do the action. " ..
+		"Place = drop a unit at that % along the path. Upgrade = bring EVERY unit in the slot up to the target tier on that path. " ..
+		"Order is respected: step 2 won't start until step 1 is done. Use multi-upgrade toggle above to upgrade all copies.",
+		C.dim, 80)
+
+	heading(planPage, "Plan options")
+	local pORow = row(planPage)
+	toggle(pORow, "Use Plan engine", "AutoUsePlan", nil, HALF)
+	toggle(pORow, "Free-flow after plan", "AutoPlanLoop", nil, HALF)
+
+	local planEditors = {}
+
+	local function buildPlanEditor(container, slotIdx)
+		local ed = { rebuild = nil }
+		local list = new("Frame", {
+			Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+			LayoutOrder = nextOrd(container),
+		}, container)
+		new("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, list)
+
+		local function addRow(index)
+			local r = row(list, 24)
+			r:FindFirstChildOfClass("UIListLayout").Padding = UDim.new(0, 3)
+			local waveBox = new("TextBox", {
+				Size = UDim2.new(0, 44, 1, 0), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium,
+				TextSize = 10, TextColor3 = C.text, ClearTextOnFocus = false, LayoutOrder = 1,
+				Text = tostring(Macro.AutoPlans[slotIdx][index].wave or 1),
+			}, r)
+			round(waveBox, 4)
+			track(waveBox.FocusLost:Connect(function()
+				local n = tonumber(waveBox.Text)
+				if n then Macro.AutoPlans[slotIdx][index].wave = math.clamp(math.floor(n), 0, 999) end
+				saveSettings()
+			end))
+			local kindBtn = new("TextButton", {
+				Size = UDim2.new(0, 64, 1, 0), BackgroundColor3 = C.dark, Font = Enum.Font.GothamBold,
+				TextSize = 10, TextColor3 = C.text, LayoutOrder = 2,
+			}, r)
+			round(kindBtn, 4)
+			local function paintKind()
+				local s = Macro.AutoPlans[slotIdx][index]
+				kindBtn.Text = s.kind == "up" and "Upgrade" or "Place"
+			end
+			paintKind()
+			track(kindBtn.MouseButton1Click:Connect(function()
+				local s = Macro.AutoPlans[slotIdx][index]
+				s.kind = s.kind == "up" and "place" or "up"
+				paintKind()
+				ed.rebuild()
+				saveSettings()
+			end))
+			local detail = new("Frame", {
+				Size = UDim2.new(1, -150, 1, 0), BackgroundTransparency = 1, LayoutOrder = 3,
+			}, r)
+			new("UIListLayout", {
+				FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 3),
+				SortOrder = Enum.SortOrder.LayoutOrder,
+			}, detail)
+
+			local s = Macro.AutoPlans[slotIdx][index]
+			if s.kind == "place" then
+				local pb = new("TextBox", {
+					Size = UDim2.new(0, 60, 1, 0), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium,
+					TextSize = 10, TextColor3 = C.text, ClearTextOnFocus = false, LayoutOrder = 1,
+					Text = tostring(math.floor((s.pct or 0.5) * 100)),
+				}, detail)
+				round(pb, 4)
+				new("TextLabel", {
+					Size = UDim2.new(0, 30, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamMedium,
+					TextSize = 10, TextColor3 = C.dim, Text = "% path", LayoutOrder = 2,
+				}, detail)
+				track(pb.FocusLost:Connect(function()
+					local n = tonumber(pb.Text)
+					if n then s.pct = math.clamp(n, 0, 100) / 100 end
+					saveSettings()
+				end))
+			else
+				local pathBtn = new("TextButton", {
+					Size = UDim2.new(0, 52, 1, 0), BackgroundColor3 = C.dark, Font = Enum.Font.GothamBold,
+					TextSize = 10, TextColor3 = C.text, LayoutOrder = 1,
+					Text = "P" .. (s.path or 1),
+				}, detail)
+				round(pathBtn, 4)
+				track(pathBtn.MouseButton1Click:Connect(function()
+					s.path = (s.path == 1) and 2 or 1
+					pathBtn.Text = "P" .. s.path
+					saveSettings()
+				end))
+				local tb = new("TextBox", {
+					Size = UDim2.new(0, 40, 1, 0), BackgroundColor3 = C.field, Font = Enum.Font.GothamMedium,
+					TextSize = 10, TextColor3 = C.text, ClearTextOnFocus = false, LayoutOrder = 2,
+					Text = tostring(s.tier or 1),
+				}, detail)
+				round(tb, 4)
+				new("TextLabel", {
+					Size = UDim2.new(0, 24, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamMedium,
+					TextSize = 10, TextColor3 = C.dim, Text = "to", LayoutOrder = 3,
+				}, detail)
+				track(tb.FocusLost:Connect(function()
+					local n = tonumber(tb.Text)
+					if n then s.tier = math.clamp(math.floor(n), 1, 20) end
+					saveSettings()
+				end))
+			end
+
+			local delB = new("TextButton", {
+				Size = UDim2.new(0, 28, 1, 0), BackgroundColor3 = C.dark, Font = Enum.Font.GothamBold,
+				TextSize = 11, TextColor3 = C.red, Text = "x", LayoutOrder = 4,
+			}, r)
+			round(delB, 4)
+			track(delB.MouseButton1Click:Connect(function()
+				table.remove(Macro.AutoPlans[slotIdx], index)
+				ed.rebuild()
+				saveSettings()
+			end))
+		end
+
+		ed.rebuild = function()
+			for _, ch in ipairs(list:GetChildren()) do
+				if ch:IsA("Frame") or ch:IsA("TextButton") then ch:Destroy() end
+			end
+			for i = 1, #Macro.AutoPlans[slotIdx] do addRow(i) end
+			local addBtn = button(list, "  + add step  ", C.green, function()
+				table.insert(Macro.AutoPlans[slotIdx], {
+					wave = 1, kind = "place", path = 1, tier = 1, pct = 0.5,
+				})
+				ed.rebuild()
+				saveSettings()
+			end)
+			addBtn.LayoutOrder = 999
+		end
+		ed.rebuild()
+		return ed
+	end
+
+	for slotIdx = 1, 7 do
+		local slotBox = new("Frame", {
+			Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C.side,
+			LayoutOrder = nextOrd(planPage),
+		}, planPage)
+		round(slotBox)
+		new("UIPadding", { PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6),
+			PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, slotBox)
+		new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, slotBox)
+		new("TextLabel", {
+			Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, Font = Enum.Font.GothamBold,
+			TextSize = 11, TextColor3 = C.head, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 1,
+			Text = string.format("SLOT %d  (%s)", slotIdx, Auto.SlotUid(slotIdx) or "?"),
+		}, slotBox)
+		planEditors[slotIdx] = buildPlanEditor(slotBox, slotIdx)
+	end
+
+	refreshPlans = function()
+		for _, f in ipairs(toggleRepaints) do pcall(f) end
+		for i = 1, 7 do if planEditors[i] then planEditors[i].rebuild() end end
+	end
+	refreshPlans()
+
+	-- TAB: Library
+	local lp = pages.Library
+	heading(lp, "Loaded macro")
+	local loadedLbl = label(lp, "", C.text)
+	local nameBox = box(lp, "macro name (saved in VortexMacros/)", Macro.FileName, function(v) Macro.FileName = v end)
+	local lr = row(lp)
+	button(lr, "Save", C.accent, function()
+		Macro:Save(nameBox.Text)
+		nameBox.Text = Macro.FileName
+		refreshLibrary()
+		hud()
+	end, HALF)
+	button(lr, "New / Clear steps", C.dark, function()
+		if Macro.Playing then Macro:Stop() end
+		table.clear(Macro.Steps)
+		setStatus("Cleared all steps")
+		hud()
+	end, HALF)
+	heading(lp, "Saved macros")
+	button(lp, "Refresh list", C.dark, function() refreshLibrary() end)
+	local libList = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+		LayoutOrder = nextOrd(lp),
+	}, lp)
+	new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, libList)
+
+	refreshLibrary = function()
+		for _, ch in ipairs(libList:GetChildren()) do
+			if ch:IsA("Frame") then ch:Destroy() end
+		end
+		local names = savedMacroNames()
+		if #names == 0 then
+			local empty = new("Frame", { Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, LayoutOrder = 1 }, libList)
+			new("TextLabel", {
+				Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 11,
+				TextColor3 = C.dim, TextXAlignment = Enum.TextXAlignment.Left, Text = "No saved macros yet.",
+			}, empty)
+			return
+		end
+		for i, name in ipairs(names) do
+			local isLoaded = (name == Macro.FileName)
+			local r = new("Frame", {
+				Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = isLoaded and C.accentDim or C.field, LayoutOrder = i,
+			}, libList)
+			round(r)
+			new("TextLabel", {
+				Size = UDim2.new(1, -140, 1, 0), Position = UDim2.fromOffset(8, 0), BackgroundTransparency = 1,
+				Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left,
+				TextTruncate = Enum.TextTruncate.AtEnd, Text = name .. (isLoaded and "   (loaded)" or ""),
+			}, r)
+			local loadB = new("TextButton", {
+				Size = UDim2.fromOffset(60, 22), Position = UDim2.new(1, -130, 0.5, -11), BackgroundColor3 = C.accent,
+				Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = Color3.new(1, 1, 1), Text = "Load",
+			}, r)
+			round(loadB, 5)
+			local delB = new("TextButton", {
+				Size = UDim2.fromOffset(60, 22), Position = UDim2.new(1, -66, 0.5, -11), BackgroundColor3 = C.dark,
+				Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.red, Text = "Delete",
+			}, r)
+			round(delB, 5)
+			track(loadB.MouseButton1Click:Connect(function()
+				if Macro:Load(name) then nameBox.Text = Macro.FileName end
+				refreshLibrary()
+				hud()
+			end))
+			local armed = false
+			track(delB.MouseButton1Click:Connect(function()
+				if not armed then
+					armed = true
+					delB.Text = "Sure?"
+					task.delay(2.5, function()
+						if armed and delB.Parent then armed = false delB.Text = "Delete" end
+					end)
+					return
+				end
+				if type(delfile) ~= "function" then setStatus("Executor missing delfile()") return end
+				local ok, err = pcall(delfile, FOLDER .. "/" .. name)
+				setStatus(ok and ("Deleted " .. name) or ("Delete failed: " .. tostring(err)))
+				refreshLibrary()
+			end))
+		end
+	end
+
+	-- TAB: Webhook
+	local wp = pages.Webhook
+	heading(wp, "Discord webhook")
+	local webBox = box(wp, "Discord webhook URL", Macro.Webhook, function(v)
+		Macro.Webhook = tostring(v):match("^%s*(.-)%s*$")
+		saveSettings()
+	end)
+	toggle(wp, "Send at the end of every game", "WebhookOn")
+	button(wp, "Send Test Webhook", C.blue, function()
+		if webBox then Macro.Webhook = tostring(webBox.Text):match("^%s*(.-)%s*$") end
 		saveSettings()
 		task.spawn(function()
 			setStatus("Sending test webhook...")
@@ -1103,21 +2810,36 @@ task.spawn(function()
 			setStatus(ok and "Test webhook sent" or ("Webhook failed: " .. msg))
 		end)
 	end)
-	local sessLbl = label(sessionText(), C.dim)
+	heading(wp, "Session")
+	local webSess = label(wp, sessionText(), C.text)
+	button(wp, "Reset session stats", C.dark, function()
+		Stats.runs, Stats.wins, Stats.losses, Stats.winTime, Stats.winTimed = 0, 0, 0, 0, 0
+		Stats.totals = {}
+		Stats.start = os.clock()
+		setStatus("Session stats reset")
+		hud()
+	end)
+	label(wp, "Each game posts: result, time, run #, wave, rewards, session win rate and running reward totals.", C.dim, 42)
 
-	local statusLbl = new("TextLabel", {
-		Size = UDim2.new(1, -16, 0, 28), Position = UDim2.new(0, 8, 1, -34), BackgroundColor3 = C.field,
-		Font = Enum.Font.GothamMedium, TextSize = 10, TextColor3 = C.ok, TextWrapped = true,
-		Text = "Status: " .. Macro.Status,
-	}, panel)
-	round(statusLbl)
+	-- TAB: Misc
+	local xp = pages.Misc
+	heading(xp, "Anti-AFK")
+	toggle(xp, "Anti-AFK (prevents the 20 min idle kick)", "AntiAFK", function(on) Extras.SetAntiAFK(on) end)
+	heading(xp, "Performance")
+	toggle(xp, "Performance boost (strip effects, shadows, textures)", "Boost", function(on) Extras.SetBoost(on) end)
+	toggle(xp, "Disable 3D rendering (black screen, best for AFK)", "NoRender", function(on) Extras.SetNoRender(on) end)
+	box(xp, "FPS cap (0 = off)", tostring(Macro.FpsCap or 0), function(v)
+		Extras.SetFps(tonumber(v) or 0)
+		saveSettings()
+	end)
+	label(xp, "Boost only changes visuals. Turning it off restores what it changed. RightShift hides this window.", C.dim, 48)
 
-	-- UI is driven by callbacks, not a poll loop
+	-- wiring
 	Macro.OnStatus = function(msg) statusLbl.Text = "Status: " .. msg end
 	Macro.OnState = function()
 		recBtn.Text = Macro.Recording and "Recording: ON (tap to stop)" or "Record Macro: OFF"
 		recBtn.BackgroundColor3 = Macro.Recording and C.red or C.accent
-		playBtn.Text = Macro.Playing and "Stop Playback" or "Playback Macro (From Step 1)"
+		playBtn.Text = Macro.Playing and "Stop Playback" or "Playback (From Step 1)"
 	end
 	Macro.OnHud = function()
 		local w, mw = Macro.Wave, Macro.MaxWave
@@ -1126,9 +2848,43 @@ task.spawn(function()
 		local s = Macro.Steps[1]
 		nextLbl.Text = s and string.format("Step 1 (%s) Need: %s Yen", tostring(s.kind):upper(), fmt(s.need))
 			or "Next Step Need: -- Yen"
-		sessLbl.Text = sessionText()
+		local st = sessionText()
+		macroSess.Text = st
+		webSess.Text = st
+		loadedLbl.Text = string.format("%s  |  %d steps", Macro.FileName, #Macro.Steps)
 	end
-	Macro.OnHud()
+
+	-- Live indicator updater (polls every 0.25s)
+	task.spawn(function()
+		while State.Alive do
+			task.wait(0.25)
+			local ind = Auto.GetIndicator()
+			if ind and ind.at > 0 and (os.clock() - ind.at) < 4 then
+				local age = os.clock() - ind.at
+				local color
+				if ind.result == "placed" then color = "✅"
+				elseif ind.result == "rejected" then color = "❌"
+				elseif ind.result == "poor" then color = "💰"
+				elseif ind.result == "capped" then color = "🚫"
+				else color = "⏳" end
+				indicatorText.Text = string.format(
+					"%s Slot %d  →  unit %s  (model %s)\n   %.0f%% along path • wave %s • try %d • %s • %.1fs ago",
+					color, ind.slot or 0, ind.unit or "?", ind.model or "?",
+					(ind.pct or 0) * 100, tostring(ind.wave or "--"), ind.attempts or 0,
+					ind.result or "idle", age)
+			elseif ind and ind.at == 0 then
+				indicatorText.Text = "Placement indicator: idle"
+			end
+		end
+	end)
+
+	local minimized = false
+	track(minBtn.MouseButton1Click:Connect(function()
+		minimized = not minimized
+		body.Visible = not minimized
+		panel.Size = minimized and UDim2.fromOffset(W, 34) or UDim2.fromOffset(W, H)
+		minBtn.Text = minimized and "+" or "-"
+	end))
 
 	local function shutdown()
 		State.Alive = false
@@ -1137,22 +2893,22 @@ task.spawn(function()
 		Macro.Loop = false
 		Macro:Stop()
 		Macro.OnStatus, Macro.OnState, Macro.OnHud = nil, nil, nil
+		pcall(Extras.Shutdown)
 		for _, c in ipairs(Conns) do pcall(function() c:Disconnect() end) end
 		if gui.Parent then gui:Destroy() end
 	end
 	genv.VortexMacroShutdown = shutdown
 	track(exitBtn.MouseButton1Click:Connect(shutdown))
 
-	if not HAS_HOOK then
-		setStatus("Executor lacks hookmetamethod/getnamecallmethod/checkcaller: recording disabled")
-	end
+	selectTab("Macro")
+	Macro.OnState()
+	Macro.OnHud()
+	if not HAS_HOOK then setStatus("Executor lacks hookmetamethod/getnamecallmethod/checkcaller") end
 end)
 
 task.spawn(function()
 	while State.Alive do
-		if not (YenSrc and YenSrc:IsDescendantOf(game)) then
-			pcall(bindYen)
-		end
+		if not (YenSrc and YenSrc:IsDescendantOf(game)) then pcall(bindYen) end
 		task.wait(3)
 	end
 end)
