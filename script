@@ -550,7 +550,7 @@ local function buildRunPayload(outcome, guessed, elapsed, entries, peak, maxW)
 	else
 		title, color = "🏁  GAME FINISHED", 0x95A5A6
 	end
-	if guessed then title ..= "  (guess)" end
+	if guessed then title ..= "  (Victory)" end
 
 	local rewardLines = {}
 	for _, e in ipairs(entries) do
